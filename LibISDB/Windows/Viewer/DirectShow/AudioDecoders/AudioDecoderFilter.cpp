@@ -41,10 +41,6 @@
 #include "AC3Decoder.hpp"
 #include <mmreg.h>
 #include "../../../../Base/DebugDef.hpp"
-#include <chrono>
-#include <cstdio>
-#include <cstdarg>
-#include <string>
 
 
 namespace LibISDB::DirectShow
@@ -75,56 +71,6 @@ constexpr long NUM_SAMPLE_BUFFERS = 4;
 
 // ジッタの許容上限
 constexpr REFERENCE_TIME MAX_JITTER = REFERENCE_TIME_SECOND / 5LL;
-
-
-// Only logs when the hosting .exe's .ini (same base name, same directory)
-// has [Debug] AudioTimingLogPath= set. When absent, the cached path stays
-// empty and every subsequent call returns immediately without touching
-// _wfopen_s, so normal use has no overhead and writes no file. Receive()/
-// Deliver() run per audio sample, so this matters - LibISDB is a reusable
-// library with no direct access to the host app's own settings object.
-const std::wstring &GetAudioTimingDebugLogPath()
-{
-	static const std::wstring s_Path = [] {
-		wchar_t ExePath[MAX_PATH] = {};
-		if (::GetModuleFileNameW(nullptr, ExePath, MAX_PATH) == 0)
-			return std::wstring();
-
-		std::wstring IniPath = ExePath;
-		const size_t Dot = IniPath.find_last_of(L'.');
-		if (Dot != std::wstring::npos)
-			IniPath.resize(Dot);
-		IniPath += L".ini";
-
-		wchar_t LogPath[MAX_PATH] = {};
-		::GetPrivateProfileStringW(L"Debug", L"AudioTimingLogPath", L"", LogPath, MAX_PATH, IniPath.c_str());
-
-		return std::wstring(LogPath);
-	}();
-
-	return s_Path;
-}
-
-
-void AudioTimingDebugLog(const wchar_t *pFormat, ...)
-{
-	const std::wstring &LogPath = GetAudioTimingDebugLogPath();
-	if (LogPath.empty())
-		return;
-
-	FILE *fp = nullptr;
-	if (_wfopen_s(&fp, LogPath.c_str(), L"a, ccs=UTF-8") != 0 || fp == nullptr)
-		return;
-	SYSTEMTIME st;
-	::GetLocalTime(&st);
-	fwprintf(fp, L"%02d:%02d:%02d.%03d ", st.wHour, st.wMinute, st.wSecond, st.wMilliseconds);
-	va_list args;
-	va_start(args, pFormat);
-	vfwprintf(fp, pFormat, args);
-	va_end(args);
-	fwprintf(fp, L"\n");
-	fclose(fp);
-}
 
 
 template<typename T> constexpr int16_t ClampSample16(T v)
@@ -546,19 +492,7 @@ HRESULT AudioDecoderFilter::Transform(IMediaSample *pIn, IMediaSample *pOut)
 			m_InputDiscontinuity = false;
 			pOutSample->SetSyncPoint(TRUE);
 
-			const auto DeliverCallStart = std::chrono::steady_clock::now();
 			hr = m_pOutput->Deliver(pOutSample);
-			const auto DeliverCallEnd = std::chrono::steady_clock::now();
-			{
-				const double DeliverCallMs = std::chrono::duration<double, std::milli>(DeliverCallEnd - DeliverCallStart).count();
-				REFERENCE_TIME rtOutStart = -1, rtOutEnd = -1;
-				pOutSample->GetTime(&rtOutStart, &rtOutEnd);
-				AudioTimingDebugLog(
-					L"Deliver: callMs=%.2f hr=%08x rtStart=%lld rtEnd=%lld m_Delay=%lld m_DelayAdjustment=%lld discontinuity=%d",
-					DeliverCallMs, static_cast<unsigned int>(hr), (long long)rtOutStart, (long long)rtOutEnd,
-					(long long)m_Delay, (long long)m_DelayAdjustment,
-					pOutSample->IsDiscontinuity() == S_OK ? 1 : 0);
-			}
 #ifdef _DEBUG
 			if (FAILED(hr)) {
 				LIBISDB_TRACE(LIBISDB_STR("サンプルを送信できません。({:08x})\n"), hr);
@@ -583,15 +517,6 @@ HRESULT AudioDecoderFilter::Receive(IMediaSample *pSample)
 	const AM_SAMPLE2_PROPERTIES *pProps = m_pInput->SampleProps();
 	if (pProps->dwStreamId != AM_STREAM_MEDIA)
 		return m_pOutput->Deliver(pSample);
-
-	{
-		REFERENCE_TIME rtInStart = -1, rtInEnd = -1;
-		pSample->GetTime(&rtInStart, &rtInEnd);
-		AudioTimingDebugLog(
-			L"Receive: size=%ld rtStart=%lld rtEnd=%lld discontinuity=%d",
-			pSample->GetActualDataLength(), (long long)rtInStart, (long long)rtInEnd,
-			pSample->IsDiscontinuity() == S_OK ? 1 : 0);
-	}
 
 	HRESULT hr;
 
