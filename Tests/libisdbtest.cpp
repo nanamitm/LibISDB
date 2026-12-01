@@ -1168,6 +1168,107 @@ TEST_CASE("EPGDataFile saves through a temporary file", "[epg][file]")
 }
 
 
+#include "../LibISDB/Utilities/Thread.hpp"
+#include <atomic>
+
+namespace
+{
+
+class CountingThread : public LibISDB::Thread
+{
+public:
+	std::atomic<int> RunCount{0};
+
+protected:
+	const LibISDB::CharType * GetThreadName() const noexcept override { return LIBISDB_STR("CountingThread"); }
+	void ThreadMain() override { RunCount++; }
+};
+
+}
+
+TEST_CASE("Thread can be restarted after Stop", "[utility][thread]")
+{
+	CountingThread Thread;
+
+	REQUIRE(Thread.Start());
+	CHECK(Thread.IsStarted());
+	Thread.Stop();
+	CHECK_FALSE(Thread.IsStarted());
+
+	// Used to fail on POSIX because the finished future kept IsStarted() true
+	REQUIRE(Thread.Start());
+	Thread.Stop();
+	CHECK_FALSE(Thread.IsStarted());
+	CHECK(Thread.RunCount == 2);
+}
+
+
+#ifdef LIBISDB_WINDOWS
+#include "../LibISDB/Windows/Utilities/COMUtilities.hpp"
+
+namespace
+{
+
+class CountedUnknown : public IUnknown
+{
+public:
+	ULONG RefCount = 1;
+
+	HRESULT STDMETHODCALLTYPE QueryInterface(REFIID riid, void **ppv) override
+	{
+		if (riid == IID_IUnknown) {
+			*ppv = static_cast<IUnknown *>(this);
+			AddRef();
+			return S_OK;
+		}
+		*ppv = nullptr;
+		return E_NOINTERFACE;
+	}
+	ULONG STDMETHODCALLTYPE AddRef() override { return ++RefCount; }
+	ULONG STDMETHODCALLTYPE Release() override { return --RefCount; }
+};
+
+}
+
+TEST_CASE("COMPointer move keeps reference counts balanced", "[windows][com]")
+{
+	CountedUnknown Object; // the test owns the initial reference
+
+	SECTION("Move from a pointer to the same object") {
+		{
+			LibISDB::COMPointer<IUnknown> A(&Object), B(&Object);
+			REQUIRE(Object.RefCount == 3);
+			A = std::move(B);
+			CHECK_FALSE(B);
+			CHECK(A.Get() == &Object);
+			CHECK(Object.RefCount == 2);
+		}
+		CHECK(Object.RefCount == 1);
+	}
+	SECTION("Self-move keeps the reference") {
+		{
+			LibISDB::COMPointer<IUnknown> A(&Object);
+			LibISDB::COMPointer<IUnknown> &Alias = A;
+			A = std::move(Alias);
+			CHECK(A.Get() == &Object);
+			CHECK(Object.RefCount == 2);
+		}
+		CHECK(Object.RefCount == 1);
+	}
+	SECTION("Move from a different object") {
+		CountedUnknown Other;
+		{
+			LibISDB::COMPointer<IUnknown> A(&Object), B(&Other);
+			A = std::move(B);
+			CHECK(Object.RefCount == 1);
+			CHECK(Other.RefCount == 2);
+		}
+		CHECK(Other.RefCount == 1);
+	}
+}
+#endif
+
+
 #if defined(LIBISDB_WINDOWS) && defined(LIBISDB_HAS_FFMPEG_AAC)
 
 #include "../LibISDB/Windows/Viewer/DirectShow/AudioDecoders/AACDecoder_LATM.hpp"
