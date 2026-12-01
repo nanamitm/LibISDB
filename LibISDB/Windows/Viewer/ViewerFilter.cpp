@@ -253,7 +253,13 @@ void ViewerFilter::Reset()
 	LIBISDB_TRACE(LIBISDB_STR("ViewerFilter::Reset()\n"));
 
 	TryBlockLock Lock(m_FilterLock);
-	Lock.TryLock(LOCK_TIMEOUT);
+	if (!Lock.TryLock(LOCK_TIMEOUT)) {
+		// The streaming thread is still inside ProcessData(). Flushing without the
+		// lock would race with it, and SetActive*PID() would then block on the lock
+		// without a timeout, so give up on this reset.
+		Log(Logger::LogType::Warning, LIBISDB_STR("ストリーム処理が終わらないため、リセットできません。"));
+		return;
+	}
 
 	Flush();
 
