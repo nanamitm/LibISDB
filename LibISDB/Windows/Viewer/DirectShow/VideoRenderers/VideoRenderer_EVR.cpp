@@ -230,6 +230,9 @@ bool VideoRenderer_EVR::Initialize(
 	return true;
 
 OnError:
+	// フィルタグラフに追加済みであれば外す (未追加なら RemoveFilter() が失敗するだけ)
+	if (m_Renderer)
+		pGraphBuilder->RemoveFilter(m_Renderer.Get());
 	m_Renderer.Release();
 
 #ifdef LIBISDB_EVR_USE_VIDEO_WINDOW

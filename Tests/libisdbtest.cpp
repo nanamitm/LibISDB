@@ -2757,6 +2757,75 @@ TEST_CASE("Audio gain control saturates instead of overflowing", "[audio][gain]"
 	}
 }
 
+#include "../LibISDB/Windows/Viewer/DirectShow/VideoRenderers/VideoRenderer.hpp"
+
+TEST_CASE("Video renderer is removed from the graph when Initialize fails", "[windows][video][renderer]")
+{
+	using LibISDB::DirectShow::VideoRenderer;
+
+	const HRESULT hrCOM = ::CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
+	REQUIRE(SUCCEEDED(hrCOM));
+
+	const auto CountFilters = [](IGraphBuilder *pGraph) {
+		int Count = 0;
+		LibISDB::COMPointer<IEnumFilters> EnumFilters;
+		if (SUCCEEDED(pGraph->EnumFilters(EnumFilters.GetPP()))) {
+			IBaseFilter *pFilter;
+			while (EnumFilters->Next(1, &pFilter, nullptr) == S_OK) {
+				pFilter->Release();
+				Count++;
+			}
+		}
+		return Count;
+	};
+
+	struct RendererCase {
+		VideoRenderer::RendererType Type;
+		CLSID clsid;
+		const char *pName;
+	};
+	const RendererCase Cases[] = {
+		// AddFilter() 後の失敗を RendererGraphGuard で戻す
+		{VideoRenderer::RendererType::VMR9, CLSID_VideoMixingRenderer9, "VMR9"},
+		// AddFilter() 後の失敗を OnError で戻す
+		{VideoRenderer::RendererType::EVR,  CLSID_EnhancedVideoRenderer, "EVR"},
+	};
+
+	// EVR は子ウィンドウを作るので、親になる (非表示の) ウィンドウが必要
+	const HWND hwndRender = ::CreateWindowExW(
+		0, L"STATIC", L"libisdbtest", WS_OVERLAPPEDWINDOW, 0, 0, 320, 240,
+		nullptr, nullptr, ::GetModuleHandleW(nullptr), nullptr);
+	REQUIRE(hwndRender != nullptr);
+
+	for (const RendererCase &Case : Cases) {
+		INFO(Case.pName);
+
+		LibISDB::COMPointer<IBaseFilter> Probe;
+		if (FAILED(::CoCreateInstance(Case.clsid, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(Probe.GetPP())))) {
+			WARN(Case.pName << " is not available on this system");
+			continue;
+		}
+		Probe.Release();
+
+		LibISDB::COMPointer<IGraphBuilder> Graph;
+		REQUIRE(SUCCEEDED(::CoCreateInstance(
+			CLSID_FilterGraph, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(Graph.GetPP()))));
+
+		{
+			std::unique_ptr<VideoRenderer> Renderer(VideoRenderer::CreateRenderer(Case.Type));
+			REQUIRE(Renderer);
+			// 入力ピンが無いので、レンダラをグラフに追加した後の RenderEx() で失敗する
+			CHECK_FALSE(Renderer->Initialize(Graph.Get(), nullptr, hwndRender, hwndRender));
+			CHECK(Renderer->GetRendererFilter() == nullptr);
+		}
+
+		CHECK(CountFilters(Graph.Get()) == 0);
+	}
+
+	::DestroyWindow(hwndRender);
+	::CoUninitialize();
+}
+
 #endif
 
 

@@ -768,6 +768,8 @@ bool VideoRenderer_VMR9Renderless::Initialize(
 		return false;
 	}
 
+	RendererGraphGuard GraphGuard(pGraphBuilder, m_Renderer.Get());
+
 	IVMRFilterConfig9 *pFilterConfig;
 	hr = m_Renderer.QueryInterface(&pFilterConfig);
 	if (FAILED(hr)) {
@@ -808,6 +810,8 @@ bool VideoRenderer_VMR9Renderless::Initialize(
 	m_hwndRender = hwndRender;
 
 	ResetError();
+
+	GraphGuard.Dismiss();
 
 	return true;
 }
