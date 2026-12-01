@@ -1063,6 +1063,94 @@ TEST_CASE("MemoryStream", "[base][stream]")
 }
 
 
+#ifdef LIBISDB_WINDOWS
+
+#include "../LibISDB/Windows/Viewer/DirectShow/SourceFilter/RingBuffer.hpp"
+#include "../LibISDB/Windows/Viewer/DirectShow/SourceFilter/TSSourceStream.hpp"
+
+TEST_CASE("ChunkedRingBuffer keeps the newest data when shrinking a wrapped buffer", "[windows][ringbuffer]")
+{
+	LibISDB::DirectShow::ChunkedRingBuffer<std::uint8_t, 1, 4> Buffer;
+	REQUIRE(Buffer.Resize(3)); // 12 units in 3 chunks
+
+	std::uint8_t Value = 0;
+	for (int i = 0; i < 12; i++, Value++)
+		Buffer.Write(&Value);
+	std::uint8_t Discard[6];
+	REQUIRE(Buffer.Read(Discard, 6) == 6); // 0-5 consumed
+	for (int i = 0; i < 6; i++, Value++)
+		Buffer.Write(&Value); // 12-17 wrap into the first chunk
+	REQUIRE(Buffer.GetUsed() == 12);
+
+	// Shrinking used to drop the first chunk, losing the wrapped newest data
+	// while still counting it as used
+	REQUIRE(Buffer.Resize(2)); // 8 units
+	REQUIRE(Buffer.GetUsed() == 8);
+	CHECK(Buffer.GetAllocatedChunkCount() <= 2);
+
+	std::uint8_t Data[8] = {};
+	REQUIRE(Buffer.Read(Data, 8) == 8);
+	for (int i = 0; i < 8; i++)
+		CHECK(Data[i] == 10 + i);
+	CHECK(Buffer.IsEmpty());
+
+	// Still usable after the resize
+	Value = 100;
+	Buffer.Write(&Value);
+	std::uint8_t Out = 0;
+	REQUIRE(Buffer.Read(&Out, 1) == 1);
+	CHECK(Out == 100);
+}
+
+TEST_CASE("TSSourceStream remaps the audio PID without changing the input packet", "[windows][sourcestream]")
+{
+	constexpr std::uint16_t VideoPID = 0x0100, OldAudioPID = 0x0110, NewAudioPID = 0x0111;
+
+	std::uint8_t Raw[188];
+	std::fill(std::begin(Raw), std::end(Raw), 0xFF_u8);
+	Raw[0] = 0x47;
+	Raw[1] = static_cast<std::uint8_t>(NewAudioPID >> 8);
+	Raw[2] = static_cast<std::uint8_t>(NewAudioPID);
+	Raw[3] = 0x10;
+	LibISDB::TSPacket Packet;
+	REQUIRE(Packet.SetData(Raw, sizeof(Raw)) == sizeof(Raw));
+	REQUIRE(Packet.ParsePacket() == LibISDB::TSPacket::ParseResult::OK);
+
+	const auto Check = [&](LibISDB::DirectShow::TSSourceStream &Stream) {
+		REQUIRE(Stream.InputData(&Packet));
+
+		// The packet is shared with other filters (e.g. a recorder behind a
+		// TeeFilter), so it must keep its own PID
+		CHECK(Packet.GetPID() == NewAudioPID);
+		CHECK(std::equal(std::begin(Raw), std::end(Raw), Packet.GetData()));
+
+		std::uint8_t Out[188] = {};
+		REQUIRE(Stream.GetData(Out, 1) == 1);
+		CHECK(((Out[1] & 0x1F) << 8 | Out[2]) == OldAudioPID);
+		CHECK((Out[1] & 0xE0) == (Raw[1] & 0xE0));
+		CHECK(std::equal(Raw + 3, Raw + 188, Out + 3));
+	};
+
+	SECTION("Main pin") {
+		LibISDB::DirectShow::TSSourceStream Stream;
+		REQUIRE(Stream.Initialize());
+		Stream.SetVideoPID(VideoPID);
+		Stream.MapAudioPID(NewAudioPID, OldAudioPID);
+		Check(Stream);
+	}
+	SECTION("Audio-only pin") {
+		LibISDB::DirectShow::TSSourceStream Stream;
+		Stream.SetExcludeVideo(true);
+		REQUIRE(Stream.Initialize());
+		Stream.SetVideoPID(VideoPID);
+		Stream.MapAudioPID(NewAudioPID, OldAudioPID);
+		Check(Stream);
+	}
+}
+
+#endif
+
+
 #include "../LibISDB/EPG/EPGDataSerializer.hpp"
 
 namespace

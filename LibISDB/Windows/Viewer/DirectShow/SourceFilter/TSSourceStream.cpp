@@ -117,8 +117,12 @@ bool TSSourceStream::InputData(DataBuffer *pData)
 {
 	BlockLock Lock(m_Lock);
 
-	TSPacket *pPacket = static_cast<TSPacket *>(pData);
+	const TSPacket *pPacket = static_cast<const TSPacket *>(pData);
 	const uint16_t PID = pPacket->GetPID();
+	// キューに積むパケットのデータ。音声 PID の付け替えでは、呼び出し元のパケットは
+	// 他のフィルタ (TeeFilter 経由の録画など) とも共有されているため書き換えず、
+	// 付け替えたコピー (m_RemapPacket) を指す
+	const uint8_t *pBytes = pData->GetData();
 
 	// 音声専用ピンでは、PAT・PMT・PCR・音声 PID のみを通す厳密な許可リストとする。
 	// 検証の結果、映像 PID 以外を単純にすべて素通しすると、EIT・データカルーセル・
@@ -154,9 +158,9 @@ bool TSSourceStream::InputData(DataBuffer *pData)
 				// 行わないと、デマルチプレクサは旧 PID のままなので新トラックの
 				// パケットが素通しされず、最初に選んだトラック以外で無音になる。
 				if (m_MapAudioPID != PID_INVALID)
-					pPacket->SetPID(m_MapAudioPID);
+					pBytes = RemapAudioPID(pBytes);
 			}
-			AddData(pData);
+			AddData(pBytes);
 		}
 		return true;
 	}
@@ -175,7 +179,7 @@ bool TSSourceStream::InputData(DataBuffer *pData)
 	const bool bVideoPacket = (PID == m_VideoPID);
 
 	if (!bVideoPacket && m_MapAudioPID != PID_INVALID) {
-		pPacket->SetPID(m_MapAudioPID);
+		pBytes = RemapAudioPID(pBytes);
 	}
 
 	if (pPacket->GetPayloadUnitStartIndicator()) {
@@ -205,7 +209,7 @@ bool TSSourceStream::InputData(DataBuffer *pData)
 	}
 
 	if (!m_EnableSync || m_PacketPool.GetCapacity() == 0) {
-		AddData(pData);
+		AddData(pBytes);
 		return true;
 	}
 
@@ -230,10 +234,10 @@ bool TSSourceStream::InputData(DataBuffer *pData)
 			if (m_PacketPool.IsFull())
 				AddPoolPacket();
 			PacketPTSData *pPacketData = m_PacketPool.Push();
-			std::memcpy(pPacketData->Data, pData->GetData(), TS_PACKET_SIZE);
+			std::memcpy(pPacketData->Data, pBytes, TS_PACKET_SIZE);
 			pPacketData->PTS = m_VideoPTS;
 		} else {
-			AddData(pData);
+			AddData(pBytes);
 		}
 
 		while (!m_PacketPool.IsEmpty() && !m_PacketQueue.IsFull()) {
@@ -268,10 +272,10 @@ bool TSSourceStream::InputData(DataBuffer *pData)
 			if (m_PacketPool.IsFull())
 				AddPoolPacket();
 			PacketPTSData *pPacketData = m_PacketPool.Push();
-			std::memcpy(pPacketData->Data, pData->GetData(), TS_PACKET_SIZE);
+			std::memcpy(pPacketData->Data, pBytes, TS_PACKET_SIZE);
 			pPacketData->PTS = m_AudioPTS;
 		} else {
-			AddData(pData);
+			AddData(pBytes);
 		}
 
 		while (!m_PacketPool.IsEmpty() && !m_PacketQueue.IsFull()) {
@@ -296,6 +300,16 @@ void TSSourceStream::AddData(const uint8_t *pData)
 	if (m_PacketQueue.IsFull())
 		m_PacketQueue.Pop(m_QueueSize / 2);
 	m_PacketQueue.Write(pData);
+}
+
+
+const uint8_t * TSSourceStream::RemapAudioPID(const uint8_t *pData)
+{
+	// PID を m_MapAudioPID に付け替えたコピーを作る (元のパケットは変更しない)
+	std::memcpy(m_RemapPacket, pData, TS_PACKET_SIZE);
+	m_RemapPacket[1] = static_cast<uint8_t>((m_RemapPacket[1] & 0xE0) | ((m_MapAudioPID >> 8) & 0x1F));
+	m_RemapPacket[2] = static_cast<uint8_t>(m_MapAudioPID & 0xFF);
+	return m_RemapPacket;
 }
 
 
