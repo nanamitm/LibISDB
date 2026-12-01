@@ -31,6 +31,7 @@
 #include "../Base/ObjectBase.hpp"
 #include "../Base/DataStream.hpp"
 #include "../Utilities/Lock.hpp"
+#include <functional>
 
 
 namespace LibISDB
@@ -74,6 +75,18 @@ namespace LibISDB
 		virtual void SetActiveAudioPID(uint16_t PID, bool ServiceChanged) {}
 
 	protected:
+		/**
+		 * 現在のスレッドで OutputData() の呼び出しがすべて戻った後に Func を呼び出す
+		 *
+		 * 上流のフィルタは OutputData() の間自身の m_FilterLock を保持しているため、
+		 * ReceiveData() の中からイベントリスナを直接呼ぶと、リスナ側で取得するロックとの間で
+		 * 順序が逆転してデッドロックする可能性がある。
+		 * この関数で登録された処理は、ストリーミングスレッドの最も外側の OutputData() が戻った時点
+		 * (どのフィルタのロックも保持していない状態)で登録順に呼ばれる。
+		 * OutputData() の呼び出し中でなければ直ちに呼ばれる。
+		 */
+		static void CallAfterOutput(std::function<void()> &&Func);
+
 		bool OutputData(DataStream *pData, int OutputIndex = 0);
 		bool OutputData(DataBuffer *pData, int OutputIndex = 0);
 		template<typename T> bool OutputData(T &Sequence, int OutputIndex = 0)

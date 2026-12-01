@@ -106,9 +106,15 @@ bool AnalyzerFilter::ReceiveData(DataStream *pData)
 			EventList.swap(m_PendingEventList);
 	}
 
-	// 保留されていたイベントを、ロックを解放した状態で発生順に通知する
-	if (!EventList.empty())
-		SendPendingEvents(EventList);
+	// 保留されていたイベントを発生順に通知する
+	// (上流のフィルタのロックも解放された後に通知されるように、
+	//  ストリーミングスレッドの OutputData() が全て戻るまで遅延させる)
+	if (!EventList.empty()) {
+		CallAfterOutput(
+			[this, List = std::move(EventList)]() {
+				SendPendingEvents(List);
+			});
+	}
 
 	return true;
 }

@@ -370,7 +370,8 @@ namespace LibISDB
 		typedef std::vector<PendingEvent> PendingEventList;
 
 		// テーブルのハンドラは m_FilterLock を保持した状態で呼ばれるため、
-		// リスナへの通知はここで溜めておき、ReceiveData() でロックを解放した後に送る
+		// リスナへの通知はここで溜めておき、ReceiveData() でロックを解放した後、
+		// 上流のフィルタの OutputData() も全て戻ってから CallAfterOutput() で送る
 		// (リスナ側のロックとの順序逆転によるデッドロックを避けるため)
 		void QueuePendingEvent(PendingEventType Type, uint16_t ServiceID = SERVICE_ID_INVALID);
 		void SendPendingEvents(const PendingEventList &List);
