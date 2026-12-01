@@ -274,7 +274,15 @@ void ViewerFilter::SetActiveVideoPID(uint16_t PID, bool ServiceChanged)
 {
 	// 映像出力ピンにPIDをマッピングする
 
-	BlockLock Lock(m_FilterLock);
+	TryBlockLock Lock(m_FilterLock);
+	if (!Lock.TryLock(LOCK_TIMEOUT)) {
+		// ストリーミングスレッドが ProcessData() から戻らない。タイムアウトなしで待つと
+		// 呼び出し元 (エンジンのロックを持っていることがある) まで止まるので、諦める。
+		// m_VideoPID は変えないので、次に同じ PID が指定されたときに再試行される。
+		LIBISDB_TRACE_WARNING(LIBISDB_STR("ViewerFilter::SetActiveVideoPID() : Lock timeout ({:04X})\n"), PID);
+		Log(Logger::LogType::Warning, LIBISDB_STR("ストリーム処理が終わらないため、映像 PID を変更できません。"));
+		return;
+	}
 
 	if (PID == m_VideoPID)
 		return;
@@ -303,7 +311,13 @@ void ViewerFilter::SetActiveAudioPID(uint16_t PID, bool ServiceChanged)
 {
 	// 音声出力ピンにPIDをマッピングする
 
-	BlockLock Lock(m_FilterLock);
+	TryBlockLock Lock(m_FilterLock);
+	if (!Lock.TryLock(LOCK_TIMEOUT)) {
+		// SetActiveVideoPID() と同じく、タイムアウトしたら変更せずに戻る
+		LIBISDB_TRACE_WARNING(LIBISDB_STR("ViewerFilter::SetActiveAudioPID() : Lock timeout ({:04X})\n"), PID);
+		Log(Logger::LogType::Warning, LIBISDB_STR("ストリーム処理が終わらないため、音声 PID を変更できません。"));
+		return;
+	}
 
 	const bool UseMap = !ServiceChanged;
 
