@@ -17,7 +17,7 @@ jobs:
           brew install coreutils cmake
           clang --version
           cmake --version
-      - uses: actions/checkout@v1
+      - uses: actions/checkout@v7
       - name: Generate project files
         run: |
           cmake -S . -B build -D CMAKE_BUILD_TYPE=Release

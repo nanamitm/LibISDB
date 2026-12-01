@@ -19,10 +19,10 @@ jobs:
           - Release
     runs-on: windows-latest
     steps:
-      - uses: actions/checkout@v1
+      - uses: actions/checkout@v7
         with:
           submodules: true
-      - uses: microsoft/setup-msbuild@v1
+      - uses: microsoft/setup-msbuild@v3
       - name: Build
         run: |
           msbuild Projects/LibISDB.sln /p:Configuration=${{ matrix.configuration }} /p:Platform=x64
