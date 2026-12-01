@@ -412,6 +412,191 @@ TEST_CASE("H264 SPS rejects truncated Exp-Golomb fields", "[media][h264]")
 }
 
 
+#include "../LibISDB/MediaParsers/H265Parser.hpp"
+
+namespace
+{
+
+// Writes an H.265 SPS RBSP bit by bit
+class H265SPSWriter
+{
+public:
+	void Bits(std::uint64_t Value, int Count)
+	{
+		for (int i = Count - 1; i >= 0; i--) {
+			if ((m_BitPos & 7) == 0)
+				m_RBSP.push_back(0);
+			if ((Value >> i) & 1)
+				m_RBSP.back() |= static_cast<std::uint8_t>(0x80 >> (m_BitPos & 7));
+			m_BitPos++;
+		}
+	}
+
+	void UE(std::uint32_t Value)
+	{
+		const std::uint64_t CodeNum = static_cast<std::uint64_t>(Value) + 1;
+		int Length = 0;
+		while ((CodeNum >> (Length + 1)) != 0)
+			Length++;
+		Bits(0, Length);
+		Bits(CodeNum, Length + 1);
+	}
+
+	// SPS fields up to num_short_term_ref_pic_sets (1920x1080, one sub-layer)
+	void WriteHeader()
+	{
+		Bits(0, 4);  // sps_video_parameter_set_id
+		Bits(0, 3);  // sps_max_sub_layers_minus1
+		Bits(1, 1);  // sps_temporal_id_nesting_flag
+		Bits(0, 2);  // general_profile_space
+		Bits(0, 1);  // general_tier_flag
+		Bits(1, 5);  // general_profile_idc (Main)
+		Bits(0x60000000, 32); // general_profile_compatibility_flag
+		Bits(0x9, 4); // progressive, interlaced, non_packed, frame_only
+		Bits(0, 44); // general_reserved_zero_44bits
+		Bits(120, 8); // general_level_idc
+		UE(0);       // sps_seq_parameter_set_id
+		UE(1);       // chroma_format_idc
+		UE(1920);    // pic_width_in_luma_samples
+		UE(1080);    // pic_height_in_luma_samples
+		Bits(0, 1);  // conformance_window_flag
+		UE(0);       // bit_depth_luma_minus8
+		UE(0);       // bit_depth_chroma_minus8
+		UE(4);       // log2_max_pic_order_cnt_lsb_minus4
+		Bits(1, 1);  // sps_sub_layer_ordering_info_present_flag
+		UE(4);       // sps_max_dec_pic_buffering_minus1
+		UE(2);       // sps_max_num_reorder_pics
+		UE(0);       // sps_max_latency_increase_plus1
+		UE(0);       // log2_min_luma_coding_block_size_minus3
+		UE(3);       // log2_diff_max_min_luma_coding_block_size
+		UE(0);       // log2_min_luma_transform_block_size_minus2
+		UE(3);       // log2_diff_max_min_luma_transform_block_size
+		UE(0);       // max_transform_hierarchy_depth_inter
+		UE(0);       // max_transform_hierarchy_depth_intra
+		Bits(0, 1);  // scaling_list_enabled_flag
+		Bits(0, 1);  // amp_enabled_flag
+		Bits(0, 1);  // sample_adaptive_offset_enabled_flag
+		Bits(0, 1);  // pcm_enabled_flag
+		UE(1);       // num_short_term_ref_pic_sets
+	}
+
+	// SPS NAL unit (with emulation prevention) followed by an access unit delimiter
+	std::vector<std::uint8_t> MakeAccessUnit()
+	{
+		Bits(1, 1); // rbsp_stop_one_bit
+		while ((m_BitPos & 7) != 0)
+			Bits(0, 1);
+
+		std::vector<std::uint8_t> Data = {0x00, 0x00, 0x01, 0x42, 0x01};
+		int Zeros = 0;
+		for (const std::uint8_t Byte : m_RBSP) {
+			if ((Zeros == 2) && (Byte <= 0x03)) {
+				Data.push_back(0x03);
+				Zeros = 0;
+			}
+			Data.push_back(Byte);
+			Zeros = (Byte == 0x00) ? Zeros + 1 : 0;
+		}
+		for (const std::uint8_t Byte : {0x00, 0x00, 0x01, 0x46, 0x01, 0x50})
+			Data.push_back(Byte);
+		return Data;
+	}
+
+private:
+	std::vector<std::uint8_t> m_RBSP;
+	int m_BitPos = 0;
+};
+
+}
+
+TEST_CASE("H265 SPS bounds the short-term RPS loops", "[media][h265]")
+{
+	SECTION("Valid SPS") {
+		H265SPSWriter Writer;
+		Writer.WriteHeader();
+		Writer.UE(1);      // num_negative_pics
+		Writer.UE(0);      // num_positive_pics
+		Writer.UE(0);      // delta_poc_s0_minus1
+		Writer.Bits(1, 1); // used_by_curr_pic_s0_flag
+		Writer.Bits(0, 1); // long_term_ref_pics_present_flag
+		Writer.Bits(0, 1); // sps_temporal_mvp_enabled_flag
+		Writer.Bits(0, 1); // strong_intra_smoothing_enabled_flag
+		Writer.Bits(0, 1); // vui_parameters_present_flag
+		const auto Data = Writer.MakeAccessUnit();
+
+		LibISDB::H265AccessUnit AccessUnit;
+		AccessUnit.SetData(Data.data(), Data.size());
+		REQUIRE(AccessUnit.ParseHeader());
+		CHECK(AccessUnit.GetHorizontalSize() == 1920);
+		CHECK(AccessUnit.GetVerticalSize() == 1080);
+	}
+	SECTION("Huge num_negative_pics is rejected without looping") {
+		// Before the fix this looped about 2^31 times
+		H265SPSWriter Writer;
+		Writer.WriteHeader();
+		Writer.UE(0x7FFFFFFE); // num_negative_pics
+		Writer.UE(0);          // num_positive_pics
+		const auto Data = Writer.MakeAccessUnit();
+
+		LibISDB::H265AccessUnit AccessUnit;
+		AccessUnit.SetData(Data.data(), Data.size());
+		CHECK_FALSE(AccessUnit.ParseHeader());
+	}
+	SECTION("Pictures beyond the DPB size are rejected") {
+		H265SPSWriter Writer;
+		Writer.WriteHeader();
+		Writer.UE(10); // num_negative_pics
+		Writer.UE(10); // num_positive_pics
+		const auto Data = Writer.MakeAccessUnit();
+
+		LibISDB::H265AccessUnit AccessUnit;
+		AccessUnit.SetData(Data.data(), Data.size());
+		CHECK_FALSE(AccessUnit.ParseHeader());
+	}
+}
+
+
+TEST_CASE("Parsing the header leaves the access unit data unchanged", "[media][h264][h265]")
+{
+	// H264ParserFilter passes the access unit on to the decoder after parsing it,
+	// so emulation prevention bytes (00 00 03) must not be removed in place.
+
+	SECTION("H.264") {
+		const std::vector<std::uint8_t> Data = {
+			0x00, 0x00, 0x01, 0x06, 0x05, 0x00, 0x00, 0x03, 0x01, 0x80,             // SEI with 00 00 03
+			0x00, 0x00, 0x01, 0x67, 0x42, 0x00, 0x1E, 0xDA, 0x05, 0x07, 0xE4,       // SPS 320x240
+			0x00, 0x00, 0x01, 0x09, 0xF0};                                          // AUD
+		LibISDB::H264AccessUnit AccessUnit;
+		AccessUnit.SetData(Data.data(), Data.size());
+		REQUIRE(AccessUnit.ParseHeader());
+		CHECK(AccessUnit.GetHorizontalSize() == 320);
+		CHECK(std::equal(Data.begin(), Data.end(), AccessUnit.GetData()));
+	}
+	SECTION("H.265") {
+		H265SPSWriter Writer;
+		Writer.WriteHeader();
+		Writer.UE(1);      // num_negative_pics
+		Writer.UE(0);      // num_positive_pics
+		Writer.UE(0);      // delta_poc_s0_minus1
+		Writer.Bits(1, 1); // used_by_curr_pic_s0_flag
+		Writer.Bits(0, 4); // long_term, temporal_mvp, strong_intra_smoothing, vui flags
+		const auto SPS = Writer.MakeAccessUnit(); // the 44 reserved zero bits get 00 00 03
+
+		std::vector<std::uint8_t> Data = {
+			0x00, 0x00, 0x01, 0x4E, 0x01, 0x05, 0x00, 0x00, 0x03, 0x01, 0x80}; // prefix SEI with 00 00 03
+		Data.insert(Data.end(), SPS.begin(), SPS.end());
+		const std::uint8_t EmulationPrevention[] = {0x00, 0x00, 0x03};
+		REQUIRE(std::search(SPS.begin(), SPS.end(), std::begin(EmulationPrevention), std::end(EmulationPrevention)) != SPS.end());
+
+		LibISDB::H265AccessUnit AccessUnit;
+		AccessUnit.SetData(Data.data(), Data.size());
+		REQUIRE(AccessUnit.ParseHeader());
+		CHECK(AccessUnit.GetHorizontalSize() == 1920);
+		CHECK(std::equal(Data.begin(), Data.end(), AccessUnit.GetData()));
+	}
+}
+
+
 #include "../LibISDB/TS/CaptionParser.hpp"
 
 namespace
@@ -501,6 +686,109 @@ TEST_CASE("Caption management bounds", "[ts][caption]")
 		REQUIRE(Parser.GetLanguageInfo(0, &Info));
 		CHECK(Info.LanguageCode == 0x656E67);
 	}
+}
+
+
+#include "../LibISDB/TS/PIDMap.hpp"
+#include "../LibISDB/TS/StreamSelector.hpp"
+
+namespace
+{
+
+LibISDB::TSPacket MakeTestPacket(std::uint16_t PID, const std::vector<std::uint8_t> &Payload = {})
+{
+	std::uint8_t Raw[188];
+	std::fill(std::begin(Raw), std::end(Raw), 0xFF);
+	Raw[0] = 0x47;
+	Raw[1] = static_cast<std::uint8_t>(0x40 | (PID >> 8)); // payload_unit_start_indicator
+	Raw[2] = static_cast<std::uint8_t>(PID & 0xFF);
+	Raw[3] = 0x10; // payload only
+	std::copy(Payload.begin(), Payload.end(), Raw + 4);
+	LibISDB::TSPacket Packet;
+	Packet.SetData(Raw, sizeof(Raw));
+	Packet.ParsePacket();
+	return Packet;
+}
+
+class CountingTarget : public LibISDB::PIDMapTarget
+{
+public:
+	int StoreCount = 0;
+	bool StorePacket(const LibISDB::TSPacket *pPacket) override { StoreCount++; return true; }
+};
+
+// Replaces itself from inside StorePacket(), as a PAT handler does when a PMT PID collides
+class SelfReplacingTarget : public LibISDB::PIDMapTarget
+{
+public:
+	LibISDB::PIDMapManager *pManager = nullptr;
+	LibISDB::PIDMapTarget *pReplacement = nullptr;
+	bool InStore = false;
+	bool Unmapped = false;
+	bool UnmappedWhileStoring = false;
+
+	bool StorePacket(const LibISDB::TSPacket *pPacket) override
+	{
+		InStore = true;
+		pManager->MapTarget(pPacket->GetPID(), pReplacement);
+		InStore = false;
+		return true;
+	}
+
+	void OnPIDUnmapped(std::uint16_t PID) override
+	{
+		Unmapped = true;
+		if (InStore)
+			UnmappedWhileStoring = true;
+	}
+};
+
+}
+
+TEST_CASE("PIDMapManager defers unmapping a target that is storing", "[ts][pidmap]")
+{
+	CountingTarget Replacement;
+	SelfReplacingTarget Target;
+	LibISDB::PIDMapManager Manager;
+	Target.pManager = &Manager;
+	Target.pReplacement = &Replacement;
+
+	REQUIRE(Manager.MapTarget(0x0100, &Target));
+	const LibISDB::TSPacket Packet = MakeTestPacket(0x0100);
+
+	CHECK(Manager.StorePacket(&Packet));
+	CHECK(Target.Unmapped);
+	CHECK_FALSE(Target.UnmappedWhileStoring);
+	CHECK(Manager.GetMapTarget(0x0100) == &Replacement);
+
+	// Later packets go to the replacement
+	CHECK(Manager.StorePacket(&Packet));
+	CHECK(Replacement.StoreCount == 1);
+}
+
+TEST_CASE("PAT listing PID 0x0000 as a PMT does not break the PAT table", "[ts][pidmap]")
+{
+	// PAT: transport_stream_id 0x0001, program 1 -> PMT PID 0x0000, followed by a
+	// second copy of the same section in the same packet
+	std::vector<std::uint8_t> Section = {
+		0x00, 0xB0, 0x0D, 0x00, 0x01, 0xC1, 0x00, 0x00,
+		0x00, 0x01, 0xE0, 0x00};
+	const std::uint32_t CRC = LibISDB::CRC32MPEG2::Calc(Section.data(), Section.size());
+	for (int Shift = 24; Shift >= 0; Shift -= 8)
+		Section.push_back(static_cast<std::uint8_t>(CRC >> Shift));
+
+	std::vector<std::uint8_t> Payload = {0x00}; // pointer_field
+	Payload.insert(Payload.end(), Section.begin(), Section.end());
+	Payload.insert(Payload.end(), Section.begin(), Section.end());
+
+	LibISDB::StreamSelector Selector;
+	for (int i = 0; i < 3; i++) {
+		LibISDB::TSPacket Packet = MakeTestPacket(LibISDB::PID_PAT, Payload);
+		Selector.InputPacket(&Packet);
+	}
+	// Reaching here without crashing is the check; the PAT handler replaced the PAT
+	// table with a PMT table on PID 0x0000 while it was still running.
+	SUCCEED();
 }
 
 
@@ -851,6 +1139,175 @@ TEST_CASE("EPG import validates counts before replacing data", "[epg][serialize]
 		break;
 	}
 }
+
+
+#include "../LibISDB/EPG/EPGDataFile.hpp"
+#include <filesystem>
+#include <fstream>
+
+namespace
+{
+
+LibISDB::String ToLibISDBPath(const std::filesystem::path &Path)
+{
+#ifdef LIBISDB_WCHAR
+	return Path.wstring();
+#else
+	return Path.string();
+#endif
+}
+
+}
+
+TEST_CASE("EPGDataFile saves through a temporary file", "[epg][file]")
+{
+	const std::filesystem::path Path =
+		std::filesystem::temp_directory_path() / "libisdbtest_EPGDataFile.dat";
+	std::filesystem::path TempPath = Path;
+	TempPath += ".tmp";
+	std::error_code ec;
+	std::filesystem::remove_all(TempPath, ec);
+	std::filesystem::remove(Path, ec);
+
+	const LibISDB::EPGDatabase::ServiceInfo Service(0x0004, 0x4010, 0x00E4);
+	LibISDB::EPGDatabase Database;
+	LibISDB::EPGDatabase::EventList Events;
+	Events.push_back(MakeTestEvent(0x1000, 1000));
+	REQUIRE(Database.SetServiceEventList(Service, std::move(Events)));
+
+	LibISDB::EPGDataFile File;
+	REQUIRE(File.Open(&Database, ToLibISDBPath(Path), LibISDB::EPGDataFile::OpenFlag::Write));
+	REQUIRE(File.Save());
+	File.Close();
+	CHECK(std::filesystem::exists(Path));
+	CHECK_FALSE(std::filesystem::exists(TempPath));
+	const auto SavedSize = std::filesystem::file_size(Path);
+
+	SECTION("The saved file loads back") {
+		LibISDB::EPGDatabase Loaded;
+		LibISDB::EPGDataFile Reader;
+		REQUIRE(Reader.Open(&Loaded, ToLibISDBPath(Path), LibISDB::EPGDataFile::OpenFlag::Read));
+		REQUIRE(Reader.Load());
+		LibISDB::EPGDatabase::EventList Result;
+		REQUIRE(Loaded.GetEventList(Service.NetworkID, Service.TransportStreamID, Service.ServiceID, &Result));
+		REQUIRE(Result.size() == 1);
+		CHECK(Result[0].EventID == 0x1000);
+	}
+	SECTION("A failed save keeps the existing file") {
+		// A directory in place of the temporary file makes the save fail
+		REQUIRE(std::filesystem::create_directory(TempPath));
+		LibISDB::EPGDatabase Empty;
+		LibISDB::EPGDataFile Writer;
+		REQUIRE(Writer.Open(&Empty, ToLibISDBPath(Path), LibISDB::EPGDataFile::OpenFlag::Write));
+		CHECK_FALSE(Writer.Save());
+		CHECK(std::filesystem::exists(Path));
+		CHECK(std::filesystem::file_size(Path) == SavedSize);
+	}
+
+	std::filesystem::remove_all(TempPath, ec);
+	std::filesystem::remove(Path, ec);
+}
+
+
+#include "../LibISDB/Utilities/Thread.hpp"
+#include <atomic>
+
+namespace
+{
+
+class CountingThread : public LibISDB::Thread
+{
+public:
+	std::atomic<int> RunCount{0};
+
+protected:
+	const LibISDB::CharType * GetThreadName() const noexcept override { return LIBISDB_STR("CountingThread"); }
+	void ThreadMain() override { RunCount++; }
+};
+
+}
+
+TEST_CASE("Thread can be restarted after Stop", "[utility][thread]")
+{
+	CountingThread Thread;
+
+	REQUIRE(Thread.Start());
+	CHECK(Thread.IsStarted());
+	Thread.Stop();
+	CHECK_FALSE(Thread.IsStarted());
+
+	// Used to fail on POSIX because the finished future kept IsStarted() true
+	REQUIRE(Thread.Start());
+	Thread.Stop();
+	CHECK_FALSE(Thread.IsStarted());
+	CHECK(Thread.RunCount == 2);
+}
+
+
+#ifdef LIBISDB_WINDOWS
+#include "../LibISDB/Windows/Utilities/COMUtilities.hpp"
+
+namespace
+{
+
+class CountedUnknown : public IUnknown
+{
+public:
+	ULONG RefCount = 1;
+
+	HRESULT STDMETHODCALLTYPE QueryInterface(REFIID riid, void **ppv) override
+	{
+		if (riid == IID_IUnknown) {
+			*ppv = static_cast<IUnknown *>(this);
+			AddRef();
+			return S_OK;
+		}
+		*ppv = nullptr;
+		return E_NOINTERFACE;
+	}
+	ULONG STDMETHODCALLTYPE AddRef() override { return ++RefCount; }
+	ULONG STDMETHODCALLTYPE Release() override { return --RefCount; }
+};
+
+}
+
+TEST_CASE("COMPointer move keeps reference counts balanced", "[windows][com]")
+{
+	CountedUnknown Object; // the test owns the initial reference
+
+	SECTION("Move from a pointer to the same object") {
+		{
+			LibISDB::COMPointer<IUnknown> A(&Object), B(&Object);
+			REQUIRE(Object.RefCount == 3);
+			A = std::move(B);
+			CHECK_FALSE(B);
+			CHECK(A.Get() == &Object);
+			CHECK(Object.RefCount == 2);
+		}
+		CHECK(Object.RefCount == 1);
+	}
+	SECTION("Self-move keeps the reference") {
+		{
+			LibISDB::COMPointer<IUnknown> A(&Object);
+			LibISDB::COMPointer<IUnknown> &Alias = A;
+			A = std::move(Alias);
+			CHECK(A.Get() == &Object);
+			CHECK(Object.RefCount == 2);
+		}
+		CHECK(Object.RefCount == 1);
+	}
+	SECTION("Move from a different object") {
+		CountedUnknown Other;
+		{
+			LibISDB::COMPointer<IUnknown> A(&Object), B(&Other);
+			A = std::move(B);
+			CHECK(Object.RefCount == 1);
+			CHECK(Other.RefCount == 2);
+		}
+		CHECK(Other.RefCount == 1);
+	}
+}
+#endif
 
 
 #include "../LibISDB/Base/DataStreamer.hpp"
@@ -1536,6 +1993,104 @@ TEST_CASE("LATM downmix output", "[windows][audio][latm][downmix]")
 		REQUIRE(Decode());
 		CHECK(Info.Info.ChannelCount == 6);
 	}
+}
+
+#endif
+
+
+#ifdef LIBISDB_WINDOWS
+
+#include "../LibISDB/Windows/Viewer/DirectShow/AudioDecoders/AC3Decoder.hpp"
+#include "../LibISDB/Windows/Viewer/DirectShow/AudioDecoders/MPEGAudioDecoder.hpp"
+
+TEST_CASE("AC3 output channels follow the layout a52 actually produced", "[audio][ac3]")
+{
+	using LibISDB::DirectShow::AC3Decoder;
+	using LibISDB::DirectShow::AudioDecoder;
+
+	const auto Map = [](int Flags) {
+		int Channels[6] = {-1, -1, -1, -1, -1, -1};
+		const int Count = AC3Decoder::GetA52OutputChannelMap(Flags, Channels);
+		return std::vector<int>(Channels, Channels + Count);
+	};
+
+	// 6ch バッファでの位置は GetChannelMap() と一致していなければならない
+	AC3Decoder Decoder;
+	int ChannelMap[6];
+	REQUIRE(Decoder.GetChannelMap(6, ChannelMap));
+	const int LFE = ChannelMap[AudioDecoder::CHANNEL_6_LFE];
+	const int L   = ChannelMap[AudioDecoder::CHANNEL_6_FL];
+	const int C   = ChannelMap[AudioDecoder::CHANNEL_6_FC];
+	const int R   = ChannelMap[AudioDecoder::CHANNEL_6_FR];
+	const int LS  = ChannelMap[AudioDecoder::CHANNEL_6_BL];
+	const int RS  = ChannelMap[AudioDecoder::CHANNEL_6_BR];
+
+	CHECK(Map(A52_3F2R | A52_LFE) == std::vector<int>{LFE, L, C, R, LS, RS});
+	CHECK(Map(A52_3F2R) == std::vector<int>{L, C, R, LS, RS});
+	// a52 は 3F2R を要求されても 3/0・2/2・2/0+LFE をそのまま返す
+	CHECK(Map(A52_3F) == std::vector<int>{L, C, R});
+	CHECK(Map(A52_2F2R) == std::vector<int>{L, R, LS, RS});
+	CHECK(Map(A52_STEREO | A52_LFE) == std::vector<int>{LFE, L, R});
+	CHECK(Map(A52_DOLBY | A52_LFE) == std::vector<int>{LFE, L, R});
+	CHECK(Map(A52_MONO | A52_LFE) == std::vector<int>{LFE, C});
+	CHECK(Map(A52_CHANNEL_MASK).empty());
+}
+
+TEST_CASE("MPEG audio decodes frames split across input buffers", "[audio][mpeg]")
+{
+	// MPEG-1 Layer II, 192kbps, 48kHz, stereo, no CRC: 144 * 192000 / 48000 = 576 bytes.
+	// ビット割り当てがすべて 0 なので無音のフレームになる
+	constexpr size_t FrameSize = 576;
+	constexpr int FrameCount = 6;
+	std::vector<std::uint8_t> Stream(FrameSize * FrameCount, 0);
+	for (int i = 0; i < FrameCount; i++) {
+		std::uint8_t *p = &Stream[i * FrameSize];
+		p[0] = 0xFF;
+		p[1] = 0xFD;
+		p[2] = 0xA4;
+		p[3] = 0x00;
+	}
+
+	LibISDB::DirectShow::MPEGAudioDecoder Decoder;
+	REQUIRE(Decoder.Open());
+
+	// フレーム境界と揃わない大きさで渡し、デコーダ内の残りデータの詰め直しを通す
+	constexpr size_t ChunkSize = 700;
+	int Decoded = 0;
+	bool AllSilent = true;
+
+	for (size_t ChunkPos = 0; ChunkPos < Stream.size(); ChunkPos += ChunkSize) {
+		const size_t ChunkEnd = std::min(ChunkPos + ChunkSize, Stream.size());
+		size_t Pos = ChunkPos;
+
+		while (Pos < ChunkEnd) {
+			const size_t Remain = ChunkEnd - Pos;
+			size_t Size = Remain;
+			LibISDB::DirectShow::AudioDecoder::DecodeFrameInfo Info;
+			if (!Decoder.Decode(&Stream[Pos], &Size, &Info)) {
+				REQUIRE(Size < Remain);
+				Pos += Size;
+				continue;
+			}
+			Pos += Size;
+			if (Info.SampleCount == 0)
+				continue;
+
+			Decoded++;
+			CHECK(Info.SampleCount == 1152);
+			CHECK(Info.Info.Frequency == 48000);
+			CHECK(Info.Info.ChannelCount == 2);
+			const std::int16_t *pPCM = reinterpret_cast<const std::int16_t *>(Info.pData);
+			for (size_t i = 0; i < Info.SampleCount * 2; i++) {
+				if (pPCM[i] != 0)
+					AllSilent = false;
+			}
+		}
+	}
+
+	// libmad は次のフレームのヘッダが見えるまでフレームを確定しないので、最後の 1 つは出ない
+	CHECK(Decoded >= FrameCount - 2);
+	CHECK(AllSilent);
 }
 
 #endif

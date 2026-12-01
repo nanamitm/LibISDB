@@ -916,7 +916,21 @@ bool ViewerFilter::OpenViewer(const OpenSettings &Settings)
 void ViewerFilter::CloseViewer()
 {
 	TryBlockLock Lock(m_FilterLock);
-	Lock.TryLock(LOCK_TIMEOUT);
+	if (!Lock.TryLock(LOCK_TIMEOUT)) {
+		// The streaming thread is still inside ProcessData() (e.g. waiting in
+		// TSSourcePin::InputData() for the buffer to drain). Releasing the source
+		// filter and the graph now would free objects it is using, so stop the graph
+		// to let it return and try again.
+		Log(Logger::LogType::Warning, LIBISDB_STR("ストリーム処理が終わらないため、フィルタグラフを停止してから再試行します。"));
+		if (m_GraphBuilder) {
+			m_GraphBuilder->Abort();
+			FilterGraph::Stop();
+		}
+		if (!Lock.TryLock(LOCK_TIMEOUT)) {
+			Log(Logger::LogType::Error, LIBISDB_STR("ストリーム処理が終わらないため、フィルタグラフを解放できません。"));
+			return;
+		}
+	}
 
 	if (m_GraphBuilder) {
 		Log(Logger::LogType::Information, LIBISDB_STR("フィルタグラフを停止しています..."));
