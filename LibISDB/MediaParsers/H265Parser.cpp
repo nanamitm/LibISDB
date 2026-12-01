@@ -184,8 +184,14 @@ bool H265AccessUnit::ParseHeader()
 				m_Header.SPS.PCMLoopFilterDisabledFlag = Bitstream.GetFlag();
 			}
 			m_Header.SPS.NumShortTermRefPicSets = Bitstream.GetUE_V();
+			// num_negative_pics / num_positive_pics are bounded by the DPB size (at most 16).
+			// They come straight from ue(v) (up to INT_MAX), so reject larger values
+			// instead of looping billions of times.
+			constexpr int MaxDPBPictures = 16;
 			int NumPics = 0;
 			for (int i = 0; i < m_Header.SPS.NumShortTermRefPicSets; i++) {
+				if (Bitstream.IsOverrun())
+					return false;
 				// short_term_ref_pic_set
 				bool InterRefPicSetPredictionFlag = false;
 				if (i != 0)
@@ -208,6 +214,9 @@ bool H265AccessUnit::ParseHeader()
 				} else {
 					const int NumNegativePics = Bitstream.GetUE_V();
 					const int NumPositivePics = Bitstream.GetUE_V();
+					if ((NumNegativePics < 0) || (NumNegativePics > MaxDPBPictures)
+							|| (NumPositivePics < 0) || (NumPositivePics > MaxDPBPictures - NumNegativePics))
+						return false;
 					NumPics = NumNegativePics + NumPositivePics;
 					for (int j = 0; j < NumNegativePics; j++) {
 						Bitstream.GetUE_V(); // delta_poc_s0_minus1
