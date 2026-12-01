@@ -374,16 +374,20 @@ bool DataStreamer::OutputDataWithCache(const uint8_t *pData, size_t DataSize)
 	while (Remain > 0) {
 		if (BufferUsed < BufferSize) {
 			const size_t CopySize = std::min(BufferSize - BufferUsed, Remain);
-			std::memcpy(m_OutputCacheBuffer.GetBuffer(), pData + (DataSize - Remain), CopySize);
+			// Append after the data already in the cache
+			std::memcpy(m_OutputCacheBuffer.GetBuffer() + BufferUsed, pData + (DataSize - Remain), CopySize);
 			BufferUsed += CopySize;
+			Remain -= CopySize;
 			m_OutputCacheBuffer.SetSize(BufferUsed);
 			if (BufferUsed < BufferSize)
 				break;
-			Remain -= CopySize;
 		}
 
 		if (!OutputCachedData())
 			return false;
+
+		// The cache has been written out; continue from what remains in it
+		BufferUsed = m_OutputCacheBuffer.GetSize();
 	}
 
 	return true;

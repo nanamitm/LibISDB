@@ -1563,6 +1563,123 @@ TEST_CASE("AnalyzerFilter notifies listeners after upstream filters release thei
 }
 
 
+#include "../LibISDB/Base/DataStreamer.hpp"
+
+namespace
+{
+
+class CapturingStreamer : public LibISDB::DataStreamer
+{
+public:
+	const LibISDB::CharType * GetObjectName() const noexcept override { return LIBISDB_STR("CapturingStreamer"); }
+
+	std::vector<std::uint8_t> Output;
+
+protected:
+	size_t OutputData(const std::uint8_t *pData, size_t DataSize) override
+	{
+		Output.insert(Output.end(), pData, pData + DataSize);
+		return DataSize;
+	}
+
+	bool IsOutputValid() const override { return true; }
+};
+
+}
+
+TEST_CASE("DataStreamer write cache keeps data in order", "[base][streamer]")
+{
+	CapturingStreamer Streamer;
+	REQUIRE(Streamer.AllocateOutputCacheBuffer(1024));
+
+	// Sizes chosen so that inputs are appended to a partially filled cache
+	// and cross the cache boundary (which used to overwrite data and hang).
+	std::vector<std::uint8_t> Expected;
+	for (const size_t Size : {600, 600, 300, 2500, 1}) {
+		std::vector<std::uint8_t> Chunk(Size);
+		for (size_t i = 0; i < Size; i++)
+			Chunk[i] = static_cast<std::uint8_t>((Expected.size() + i) % 251);
+		CHECK(Streamer.InputData(Chunk.data(), Chunk.size()));
+		Expected.insert(Expected.end(), Chunk.begin(), Chunk.end());
+	}
+	REQUIRE(Streamer.FlushBuffer());
+
+	CHECK(Streamer.Output == Expected);
+}
+
+
+#include "../LibISDB/Base/StreamBuffer.hpp"
+
+namespace
+{
+
+// Storage whose writes always fail, like a file storage on a full disk
+class FailingDataStorage : public LibISDB::DataStorage
+{
+public:
+	bool Allocate(SizeType Size) override { m_Capacity = Size; return true; }
+	void Free() noexcept override { m_Capacity = 0; }
+	SizeType GetCapacity() const override { return m_Capacity; }
+	SizeType GetDataSize() const override { return 0; }
+	size_t Read(void *pData, size_t Size) override { return 0; }
+	size_t Write(const void *pData, size_t Size) override { return 0; }
+	bool SetPos(SizeType Pos) override { return Pos == 0; }
+	SizeType GetPos() const override { return 0; }
+
+private:
+	SizeType m_Capacity = 0;
+};
+
+class FailingDataStorageManager : public LibISDB::DataStorageManager
+{
+public:
+	LibISDB::DataStorage * CreateDataStorage() override { return new FailingDataStorage; }
+};
+
+}
+
+TEST_CASE("StreamBuffer PushBack", "[base][streambuffer]")
+{
+	SECTION("Data spanning several blocks reads back") {
+		auto Buffer = std::make_shared<LibISDB::StreamBuffer>();
+		REQUIRE(Buffer->Create(16, 1, 8));
+		std::vector<std::uint8_t> Data(40);
+		for (size_t i = 0; i < Data.size(); i++)
+			Data[i] = static_cast<std::uint8_t>(i);
+		CHECK(Buffer->PushBack(Data.data(), Data.size()) == Data.size());
+
+		LibISDB::StreamBuffer::SequentialReader Reader;
+		REQUIRE(Reader.Open(Buffer));
+		std::vector<std::uint8_t> ReadData(Data.size());
+		CHECK(Reader.Read(ReadData.data(), ReadData.size()) == Data.size());
+		CHECK(ReadData == Data);
+	}
+	SECTION("A storage write error does not loop forever") {
+		LibISDB::StreamBuffer Buffer;
+		REQUIRE(Buffer.Create(16, 0, 4, new FailingDataStorageManager));
+		std::vector<std::uint8_t> Data(100, 0x55);
+		CHECK(Buffer.PushBack(Data.data(), Data.size()) == 0);
+		CHECK(Buffer.PushBack(Data.data(), Data.size()) == 0);
+	}
+}
+
+
+#include "../LibISDB/Base/JISKanjiMap.hpp"
+
+TEST_CASE("JIS X 0213 supplementary kanji in UTF-16", "[base][string]")
+{
+	// Plane 2, row 1 cell 1 is U+20089
+	char16_t UTF16[2] = {};
+	REQUIRE(LibISDB::JISX0213KanjiToUTF16(2, 0x2121, UTF16, std::size(UTF16)) == 2);
+	CHECK(UTF16[0] == 0xD840);
+	CHECK(UTF16[1] == 0xDC89);
+
+	char32_t UTF32[2] = {};
+	REQUIRE(LibISDB::JISX0213KanjiToUTF32(2, 0x2121, UTF32, std::size(UTF32)) == 1);
+	CHECK(UTF32[0] == 0x20089);
+}
+
+
 #if defined(LIBISDB_WINDOWS) && defined(LIBISDB_HAS_FFMPEG_AAC)
 
 #include "../LibISDB/Windows/Viewer/DirectShow/AudioDecoders/AACDecoder_LATM.hpp"
