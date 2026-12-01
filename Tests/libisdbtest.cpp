@@ -597,6 +597,121 @@ TEST_CASE("Parsing the header leaves the access unit data unchanged", "[media][h
 }
 
 
+#include "../LibISDB/TS/TSPacket.hpp"
+
+TEST_CASE("TSPacket payload stays inside the packet", "[ts][packet]")
+{
+	// adaptation_field_control = 3 (adaptation field + payload)
+	const auto MakePacket = [](std::uint8_t AdaptationFieldLength) {
+		std::uint8_t Raw[188];
+		std::fill(std::begin(Raw), std::end(Raw), 0xFF_u8);
+		Raw[0] = 0x47;
+		Raw[1] = 0x00;
+		Raw[2] = 0x11;
+		Raw[3] = 0x30;
+		Raw[4] = AdaptationFieldLength;
+		Raw[5] = 0x00;
+		return std::vector<std::uint8_t>(std::begin(Raw), std::end(Raw));
+	};
+
+	SECTION("The longest valid adaptation field leaves one payload byte") {
+		const std::vector<std::uint8_t> Raw = MakePacket(182);
+		LibISDB::TSPacket Packet;
+		REQUIRE(Packet.SetData(Raw.data(), Raw.size()) == Raw.size());
+		REQUIRE(Packet.ParsePacket() == LibISDB::TSPacket::ParseResult::OK);
+		CHECK(Packet.GetPayloadSize() == 1);
+		CHECK(Packet.GetPayloadData() == Packet.GetData() + 187);
+	}
+
+	// Such packets are FormatError, but are still passed downstream when
+	// TSPacketParserFilter::SetOutputErrorPacket(true) is set
+	for (const std::uint8_t Length : {183, 200, 255}) {
+		DYNAMIC_SECTION("Invalid adaptation field length " << int(Length)) {
+			const std::vector<std::uint8_t> Raw = MakePacket(Length);
+			LibISDB::TSPacket Packet;
+			REQUIRE(Packet.SetData(Raw.data(), Raw.size()) == Raw.size());
+			REQUIRE(Packet.ParsePacket() == LibISDB::TSPacket::ParseResult::FormatError);
+			CHECK(Packet.GetPayloadData() == nullptr);
+			CHECK(Packet.GetPayloadSize() == 0);
+			const LibISDB::TSPacket &ConstPacket = Packet;
+			CHECK(ConstPacket.GetPayloadData() == nullptr);
+		}
+	}
+}
+
+
+#include "../LibISDB/Filters/AsyncStreamingFilter.hpp"
+#include "../LibISDB/Filters/SourceFilter.hpp"
+#include <atomic>
+#include <chrono>
+#include <thread>
+
+namespace
+{
+
+// Pull source whose first FetchSource() pushes data into the filter after a
+// delay, so that StopStreaming() is called while it is about to do so
+class DelayedPullSource
+	: public LibISDB::SourceFilter
+{
+public:
+	DelayedPullSource() : SourceFilter(SourceMode::Pull) {}
+
+	const LibISDB::CharType * GetObjectName() const noexcept override { return LIBISDB_STR("DelayedPullSource"); }
+
+	bool OpenSource(const LibISDB::String &Name) override { return true; }
+	bool CloseSource() override { return true; }
+	bool IsSourceOpen() const override { return true; }
+	SourceMode GetAvailableSourceModes() const noexcept override { return SourceMode::Pull; }
+
+	bool FetchSource(size_t RequestSize) override
+	{
+		if (Entered.exchange(true)) {
+			std::this_thread::sleep_for(std::chrono::milliseconds(10));
+			return false;
+		}
+
+		std::this_thread::sleep_for(std::chrono::milliseconds(300));
+
+		LibISDB::DataBuffer Buffer(188, 0x47);
+		LibISDB::SingleDataStream<LibISDB::DataBuffer> Stream(&Buffer);
+		pTarget->ReceiveData(&Stream);
+		Delivered = true;
+		return true;
+	}
+
+	LibISDB::AsyncStreamingFilter *pTarget = nullptr;
+	std::atomic<bool> Entered{false};
+	std::atomic<bool> Delivered{false};
+};
+
+}
+
+TEST_CASE("AsyncStreamingFilter stops while the pull source is delivering data", "[filter][async]")
+{
+	LibISDB::AsyncStreamingFilter Filter;
+	DelayedPullSource Source;
+	Source.pTarget = &Filter;
+
+	REQUIRE(Filter.CreateBuffer(188 * 16, 1, 4));
+	REQUIRE(Filter.SetSourceFilter(&Source));
+	REQUIRE(Filter.StartStreaming());
+
+	for (int i = 0; (i < 500) && !Source.Entered; i++)
+		std::this_thread::sleep_for(std::chrono::milliseconds(10));
+	REQUIRE(Source.Entered);
+
+	// Used to hold the filter lock while waiting for the threads, so the pull
+	// thread blocked in ReceiveData() until the 10 second timeout killed it
+	const auto Start = std::chrono::steady_clock::now();
+	Filter.StopStreaming();
+	const auto Elapsed = std::chrono::steady_clock::now() - Start;
+
+	CHECK(Source.Delivered);
+	CHECK(Elapsed < std::chrono::seconds(3));
+}
+
+
 #include "../LibISDB/TS/CaptionParser.hpp"
 
 namespace
