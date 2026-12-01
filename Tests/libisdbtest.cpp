@@ -2630,6 +2630,133 @@ TEST_CASE("MPEG audio decodes frames split across input buffers", "[audio][mpeg]
 	CHECK(AllSilent);
 }
 
+#include "../LibISDB/Windows/Viewer/DirectShow/AudioDecoders/AACDecoder_FAAD2.hpp"
+#include "../LibISDB/Windows/Viewer/DirectShow/AudioDecoders/AudioDecoderFilter.hpp"
+
+TEST_CASE("FAAD2 3 to 5 channel output is expanded to the 6ch layout", "[audio][aac]")
+{
+	using LibISDB::DirectShow::AACDecoder_FAAD2;
+	using LibISDB::DirectShow::AudioDecoder;
+
+	// neaacdec.h のチャンネル位置
+	constexpr uint8_t FC = 1, FL = 2, FR = 3, SL = 4, SR = 5, BL = 6, BR = 7, BC = 8, LFE = 9;
+
+	// 6ch バッファでの位置は GetChannelMap(6) と一致していなければならない
+	AACDecoder_FAAD2 Decoder;
+	int ChannelMap[6];
+	REQUIRE(Decoder.GetChannelMap(6, ChannelMap));
+	const int OutFL  = ChannelMap[AudioDecoder::CHANNEL_6_FL];
+	const int OutFR  = ChannelMap[AudioDecoder::CHANNEL_6_FR];
+	const int OutFC  = ChannelMap[AudioDecoder::CHANNEL_6_FC];
+	const int OutLFE = ChannelMap[AudioDecoder::CHANNEL_6_LFE];
+	const int OutBL  = ChannelMap[AudioDecoder::CHANNEL_6_BL];
+	const int OutBR  = ChannelMap[AudioDecoder::CHANNEL_6_BR];
+
+	SECTION("3/0") {
+		const uint8_t Positions[] = {FC, FL, FR};
+		const int16_t Src[] = {100, 200, 300, -100, -200, -300};
+		int16_t Dst[12];
+		REQUIRE(AACDecoder_FAAD2::ExpandTo6Channels(Src, 3, Positions, 2, Dst));
+		for (int i = 0; i < 2; i++) {
+			const int Sign = (i == 0) ? 1 : -1;
+			const int16_t *p = Dst + i * 6;
+			CHECK(p[OutFC] == 100 * Sign);
+			CHECK(p[OutFL] == 200 * Sign);
+			CHECK(p[OutFR] == 300 * Sign);
+			CHECK(p[OutBL] == 0);
+			CHECK(p[OutBR] == 0);
+			CHECK(p[OutLFE] == 0);
+		}
+	}
+
+	SECTION("3/1 splits the back center into both surrounds at -3dB") {
+		const uint8_t Positions[] = {FC, FL, FR, BC};
+		const int16_t Src[] = {1, 2, 3, 10000};
+		int16_t Dst[6];
+		REQUIRE(AACDecoder_FAAD2::ExpandTo6Channels(Src, 4, Positions, 1, Dst));
+		CHECK(Dst[OutFC] == 1);
+		CHECK(Dst[OutFL] == 2);
+		CHECK(Dst[OutFR] == 3);
+		CHECK(Dst[OutBL] == 7070);
+		CHECK(Dst[OutBR] == 7070);
+		CHECK(Dst[OutLFE] == 0);
+	}
+
+	SECTION("3/2 with side or back surrounds") {
+		const int16_t Src[] = {1, 2, 3, 4, 5};
+		const uint8_t SidePositions[] = {FC, FL, FR, SL, SR};
+		const uint8_t BackPositions[] = {FC, FL, FR, BL, BR};
+		for (const uint8_t *Positions : {SidePositions, BackPositions}) {
+			int16_t Dst[6];
+			REQUIRE(AACDecoder_FAAD2::ExpandTo6Channels(Src, 5, Positions, 1, Dst));
+			CHECK(Dst[OutFC] == 1);
+			CHECK(Dst[OutFL] == 2);
+			CHECK(Dst[OutFR] == 3);
+			CHECK(Dst[OutBL] == 4);
+			CHECK(Dst[OutBR] == 5);
+			CHECK(Dst[OutLFE] == 0);
+		}
+	}
+
+	SECTION("2/0 + LFE") {
+		const uint8_t Positions[] = {FL, FR, LFE};
+		const int16_t Src[] = {7, 8, 9};
+		int16_t Dst[6];
+		REQUIRE(AACDecoder_FAAD2::ExpandTo6Channels(Src, 3, Positions, 1, Dst));
+		CHECK(Dst[OutFL] == 7);
+		CHECK(Dst[OutFR] == 8);
+		CHECK(Dst[OutLFE] == 9);
+		CHECK(Dst[OutFC] == 0);
+		CHECK(Dst[OutBL] == 0);
+		CHECK(Dst[OutBR] == 0);
+	}
+
+	SECTION("unknown or duplicate positions are rejected") {
+		const int16_t Src[] = {0, 0, 0};
+		int16_t Dst[6];
+		const uint8_t Unknown[] = {FC, FL, 0};
+		const uint8_t Duplicate[] = {FL, FL, FR};
+		CHECK_FALSE(AACDecoder_FAAD2::ExpandTo6Channels(Src, 3, Unknown, 1, Dst));
+		CHECK_FALSE(AACDecoder_FAAD2::ExpandTo6Channels(Src, 3, Duplicate, 1, Dst));
+		CHECK_FALSE(AACDecoder_FAAD2::ExpandTo6Channels(Src, 7, Unknown, 1, Dst));
+	}
+}
+
+TEST_CASE("Audio gain control saturates instead of overflowing", "[audio][gain]")
+{
+	using LibISDB::DirectShow::AudioDecoderFilter;
+
+	SECTION("ordinary gains scale the samples") {
+		int16_t Buffer[] = {1000, -1000, 0};
+		AudioDecoderFilter::GainControl(Buffer, 3, 0.5f);
+		CHECK(Buffer[0] == 500);
+		CHECK(Buffer[1] == -500);
+		CHECK(Buffer[2] == 0);
+	}
+
+	SECTION("gains above 16x clip at full scale") {
+		// 32767 * (20 * 0x1000) は int の範囲を超える
+		int16_t Buffer[] = {32767, -32768, 1000, -1000};
+		AudioDecoderFilter::GainControl(Buffer, 4, 20.0f);
+		CHECK(Buffer[0] == 32767);
+		CHECK(Buffer[1] == -32768);
+		CHECK(Buffer[2] == 20000);
+		CHECK(Buffer[3] == -20000);
+	}
+
+	SECTION("extreme gains stay saturated") {
+		int16_t Buffer[] = {1, -1};
+		AudioDecoderFilter::GainControl(Buffer, 2, 1.0e30f);
+		CHECK(Buffer[0] == 32767);
+		CHECK(Buffer[1] == -32768);
+
+		int16_t Negative[] = {1, -1};
+		AudioDecoderFilter::GainControl(Negative, 2, -1.0e30f);
+		CHECK(Negative[0] == -32768);
+		CHECK(Negative[1] == 32767);
+	}
+}
+
 #endif
 
 

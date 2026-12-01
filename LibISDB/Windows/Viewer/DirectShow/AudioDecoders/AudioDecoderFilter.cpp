@@ -77,7 +77,7 @@ template<typename T> constexpr int16_t ClampSample16(T v)
 {
 	return v > std::numeric_limits<int16_t>::max() ? std::numeric_limits<int16_t>::max() :
 	       v < std::numeric_limits<int16_t>::min() ? std::numeric_limits<int16_t>::min() :
-	       static_cast<T>(v);
+	       static_cast<int16_t>(v);
 }
 
 
@@ -1441,7 +1441,14 @@ size_t AudioDecoderFilter::MapSurroundChannels(int16_t *pDst, const int16_t *pSr
 void AudioDecoderFilter::GainControl(int16_t *pBuffer, size_t Samples, float Gain)
 {
 	constexpr int Factor = 0x1000;
-	const int Level = static_cast<int>(Gain * static_cast<float>(Factor));
+	// 大きなゲインで int をオーバーフローさせないよう、レベルを制限して 64 ビットで計算する
+	// (0x10000000 / Factor = 65536 倍あれば、どのサンプルも飽和する)
+	constexpr double MaxLevel = 0x10000000;
+	const double ScaledGain = static_cast<double>(Gain) * Factor;
+	const int64_t Level =
+		!(ScaledGain > -MaxLevel) ? static_cast<int64_t>(-MaxLevel) :
+		!(ScaledGain <  MaxLevel) ? static_cast<int64_t>( MaxLevel) :
+		static_cast<int64_t>(ScaledGain);
 
 	if (Level != Factor) {
 		int16_t *p, *pEnd;
@@ -1449,7 +1456,7 @@ void AudioDecoderFilter::GainControl(int16_t *pBuffer, size_t Samples, float Gai
 		p = pBuffer;
 		pEnd= p + Samples;
 		while (p < pEnd) {
-			const int Value = (static_cast<int>(*p) * Level) / Factor;
+			const int64_t Value = (static_cast<int64_t>(*p) * Level) / Factor;
 			*p++ = ClampSample16(Value);
 		}
 	}
