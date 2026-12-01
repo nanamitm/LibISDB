@@ -504,6 +504,109 @@ TEST_CASE("Caption management bounds", "[ts][caption]")
 }
 
 
+#include "../LibISDB/TS/PIDMap.hpp"
+#include "../LibISDB/TS/StreamSelector.hpp"
+
+namespace
+{
+
+LibISDB::TSPacket MakeTestPacket(std::uint16_t PID, const std::vector<std::uint8_t> &Payload = {})
+{
+	std::uint8_t Raw[188];
+	std::fill(std::begin(Raw), std::end(Raw), 0xFF);
+	Raw[0] = 0x47;
+	Raw[1] = static_cast<std::uint8_t>(0x40 | (PID >> 8)); // payload_unit_start_indicator
+	Raw[2] = static_cast<std::uint8_t>(PID & 0xFF);
+	Raw[3] = 0x10; // payload only
+	std::copy(Payload.begin(), Payload.end(), Raw + 4);
+	LibISDB::TSPacket Packet;
+	Packet.SetData(Raw, sizeof(Raw));
+	Packet.ParsePacket();
+	return Packet;
+}
+
+class CountingTarget : public LibISDB::PIDMapTarget
+{
+public:
+	int StoreCount = 0;
+	bool StorePacket(const LibISDB::TSPacket *pPacket) override { StoreCount++; return true; }
+};
+
+// Replaces itself from inside StorePacket(), as a PAT handler does when a PMT PID collides
+class SelfReplacingTarget : public LibISDB::PIDMapTarget
+{
+public:
+	LibISDB::PIDMapManager *pManager = nullptr;
+	LibISDB::PIDMapTarget *pReplacement = nullptr;
+	bool InStore = false;
+	bool Unmapped = false;
+	bool UnmappedWhileStoring = false;
+
+	bool StorePacket(const LibISDB::TSPacket *pPacket) override
+	{
+		InStore = true;
+		pManager->MapTarget(pPacket->GetPID(), pReplacement);
+		InStore = false;
+		return true;
+	}
+
+	void OnPIDUnmapped(std::uint16_t PID) override
+	{
+		Unmapped = true;
+		if (InStore)
+			UnmappedWhileStoring = true;
+	}
+};
+
+}
+
+TEST_CASE("PIDMapManager defers unmapping a target that is storing", "[ts][pidmap]")
+{
+	CountingTarget Replacement;
+	SelfReplacingTarget Target;
+	LibISDB::PIDMapManager Manager;
+	Target.pManager = &Manager;
+	Target.pReplacement = &Replacement;
+
+	REQUIRE(Manager.MapTarget(0x0100, &Target));
+	const LibISDB::TSPacket Packet = MakeTestPacket(0x0100);
+
+	CHECK(Manager.StorePacket(&Packet));
+	CHECK(Target.Unmapped);
+	CHECK_FALSE(Target.UnmappedWhileStoring);
+	CHECK(Manager.GetMapTarget(0x0100) == &Replacement);
+
+	// Later packets go to the replacement
+	CHECK(Manager.StorePacket(&Packet));
+	CHECK(Replacement.StoreCount == 1);
+}
+
+TEST_CASE("PAT listing PID 0x0000 as a PMT does not break the PAT table", "[ts][pidmap]")
+{
+	// PAT: transport_stream_id 0x0001, program 1 -> PMT PID 0x0000, followed by a
+	// second copy of the same section in the same packet
+	std::vector<std::uint8_t> Section = {
+		0x00, 0xB0, 0x0D, 0x00, 0x01, 0xC1, 0x00, 0x00,
+		0x00, 0x01, 0xE0, 0x00};
+	const std::uint32_t CRC = LibISDB::CRC32MPEG2::Calc(Section.data(), Section.size());
+	for (int Shift = 24; Shift >= 0; Shift -= 8)
+		Section.push_back(static_cast<std::uint8_t>(CRC >> Shift));
+
+	std::vector<std::uint8_t> Payload = {0x00}; // pointer_field
+	Payload.insert(Payload.end(), Section.begin(), Section.end());
+	Payload.insert(Payload.end(), Section.begin(), Section.end());
+
+	LibISDB::StreamSelector Selector;
+	for (int i = 0; i < 3; i++) {
+		LibISDB::TSPacket Packet = MakeTestPacket(LibISDB::PID_PAT, Payload);
+		Selector.InputPacket(&Packet);
+	}
+	// Reaching here without crashing is the check; the PAT handler replaced the PAT
+	// table with a PMT table on PID 0x0000 while it was still running.
+	SUCCEED();
+}
+
+
 #include "../LibISDB/Base/MemoryStream.hpp"
 
 TEST_CASE("MemoryStream", "[base][stream]")
