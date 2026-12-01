@@ -70,15 +70,17 @@ bool H265AccessUnit::ParseHeader()
 		// nuh_layer_id u(6)
 		// nuh_temporal_id_plus1 u(3)
 		Pos += 2;
-		size_t NALUnitSize = NextPos - 3 - Pos;
-
-		NALUnitSize = EBSPToRBSP(&m_pData[Pos], NALUnitSize);
-		if (NALUnitSize == static_cast<size_t>(-1))
-			break;
+		const size_t NALUnitSize = NextPos - 3 - Pos;
 
 		if (NALUnitType == 0x21) {
 			// Sequence parameter set
-			BitstreamReader Bitstream(&m_pData[Pos], NALUnitSize);
+			// Convert a copy to RBSP so that the access unit data is left unchanged
+			m_RBSPBuffer.assign(&m_pData[Pos], &m_pData[Pos] + NALUnitSize);
+			const size_t RBSPSize = EBSPToRBSP(m_RBSPBuffer.data(), m_RBSPBuffer.size());
+			if (RBSPSize == static_cast<size_t>(-1))
+				break;
+
+			BitstreamReader Bitstream(m_RBSPBuffer.data(), RBSPSize);
 
 			m_Header.SPS.SPSVideoParameterSetID = static_cast<uint8_t>(Bitstream.GetBits(4));
 			m_Header.SPS.SPSMaxSubLayersMinus1 = static_cast<uint8_t>(Bitstream.GetBits(3));
