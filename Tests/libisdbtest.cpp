@@ -1881,6 +1881,104 @@ TEST_CASE("LATM downmix output", "[windows][audio][latm][downmix]")
 #endif
 
 
+#ifdef LIBISDB_WINDOWS
+
+#include "../LibISDB/Windows/Viewer/DirectShow/AudioDecoders/AC3Decoder.hpp"
+#include "../LibISDB/Windows/Viewer/DirectShow/AudioDecoders/MPEGAudioDecoder.hpp"
+
+TEST_CASE("AC3 output channels follow the layout a52 actually produced", "[audio][ac3]")
+{
+	using LibISDB::DirectShow::AC3Decoder;
+	using LibISDB::DirectShow::AudioDecoder;
+
+	const auto Map = [](int Flags) {
+		int Channels[6] = {-1, -1, -1, -1, -1, -1};
+		const int Count = AC3Decoder::GetA52OutputChannelMap(Flags, Channels);
+		return std::vector<int>(Channels, Channels + Count);
+	};
+
+	// 6ch バッファでの位置は GetChannelMap() と一致していなければならない
+	AC3Decoder Decoder;
+	int ChannelMap[6];
+	REQUIRE(Decoder.GetChannelMap(6, ChannelMap));
+	const int LFE = ChannelMap[AudioDecoder::CHANNEL_6_LFE];
+	const int L   = ChannelMap[AudioDecoder::CHANNEL_6_FL];
+	const int C   = ChannelMap[AudioDecoder::CHANNEL_6_FC];
+	const int R   = ChannelMap[AudioDecoder::CHANNEL_6_FR];
+	const int LS  = ChannelMap[AudioDecoder::CHANNEL_6_BL];
+	const int RS  = ChannelMap[AudioDecoder::CHANNEL_6_BR];
+
+	CHECK(Map(A52_3F2R | A52_LFE) == std::vector<int>{LFE, L, C, R, LS, RS});
+	CHECK(Map(A52_3F2R) == std::vector<int>{L, C, R, LS, RS});
+	// a52 は 3F2R を要求されても 3/0・2/2・2/0+LFE をそのまま返す
+	CHECK(Map(A52_3F) == std::vector<int>{L, C, R});
+	CHECK(Map(A52_2F2R) == std::vector<int>{L, R, LS, RS});
+	CHECK(Map(A52_STEREO | A52_LFE) == std::vector<int>{LFE, L, R});
+	CHECK(Map(A52_DOLBY | A52_LFE) == std::vector<int>{LFE, L, R});
+	CHECK(Map(A52_MONO | A52_LFE) == std::vector<int>{LFE, C});
+	CHECK(Map(A52_CHANNEL_MASK).empty());
+}
+
+TEST_CASE("MPEG audio decodes frames split across input buffers", "[audio][mpeg]")
+{
+	// MPEG-1 Layer II, 192kbps, 48kHz, stereo, no CRC: 144 * 192000 / 48000 = 576 bytes.
+	// ビット割り当てがすべて 0 なので無音のフレームになる
+	constexpr size_t FrameSize = 576;
+	constexpr int FrameCount = 6;
+	std::vector<std::uint8_t> Stream(FrameSize * FrameCount, 0);
+	for (int i = 0; i < FrameCount; i++) {
+		std::uint8_t *p = &Stream[i * FrameSize];
+		p[0] = 0xFF;
+		p[1] = 0xFD;
+		p[2] = 0xA4;
+		p[3] = 0x00;
+	}
+
+	LibISDB::DirectShow::MPEGAudioDecoder Decoder;
+	REQUIRE(Decoder.Open());
+
+	// フレーム境界と揃わない大きさで渡し、デコーダ内の残りデータの詰め直しを通す
+	constexpr size_t ChunkSize = 700;
+	int Decoded = 0;
+	bool AllSilent = true;
+
+	for (size_t ChunkPos = 0; ChunkPos < Stream.size(); ChunkPos += ChunkSize) {
+		const size_t ChunkEnd = std::min(ChunkPos + ChunkSize, Stream.size());
+		size_t Pos = ChunkPos;
+
+		while (Pos < ChunkEnd) {
+			const size_t Remain = ChunkEnd - Pos;
+			size_t Size = Remain;
+			LibISDB::DirectShow::AudioDecoder::DecodeFrameInfo Info;
+			if (!Decoder.Decode(&Stream[Pos], &Size, &Info)) {
+				REQUIRE(Size < Remain);
+				Pos += Size;
+				continue;
+			}
+			Pos += Size;
+			if (Info.SampleCount == 0)
+				continue;
+
+			Decoded++;
+			CHECK(Info.SampleCount == 1152);
+			CHECK(Info.Info.Frequency == 48000);
+			CHECK(Info.Info.ChannelCount == 2);
+			const std::int16_t *pPCM = reinterpret_cast<const std::int16_t *>(Info.pData);
+			for (size_t i = 0; i < Info.SampleCount * 2; i++) {
+				if (pPCM[i] != 0)
+					AllSilent = false;
+			}
+		}
+	}
+
+	// libmad は次のフレームのヘッダが見えるまでフレームを確定しないので、最後の 1 つは出ない
+	CHECK(Decoded >= FrameCount - 2);
+	CHECK(AllSilent);
+}
+
+#endif
+
+
 #ifdef LIBISDB_TEST_WMAIN
 
 static char * ConvertArg(const wchar_t *arg)

@@ -253,7 +253,7 @@ bool AACDecoder_FDK::DecodeFrame(const ADTSFrame *pFrame, ReturnArg<DecodeFrameI
 }
 
 
-#endif // LIBISDB_HAS_FDK_AAC
-
-
 } // namespace LibISDB::DirectShow
+
+
+#endif // LIBISDB_HAS_FDK_AAC

@@ -493,7 +493,6 @@ HRESULT AudioDecoderFilter::Transform(IMediaSample *pIn, IMediaSample *pOut)
 			pOutSample->SetSyncPoint(TRUE);
 
 			hr = m_pOutput->Deliver(pOutSample);
-#ifdef _DEBUG
 			if (FAILED(hr)) {
 				LIBISDB_TRACE(LIBISDB_STR("サンプルを送信できません。({:08x})\n"), hr);
 				if (m_Passthrough && !m_PassthroughError) {
@@ -501,7 +500,6 @@ HRESULT AudioDecoderFilter::Transform(IMediaSample *pIn, IMediaSample *pOut)
 					m_EventListenerList.CallEventListener(&EventListener::OnSPDIFPassthroughError, hr);
 				}
 			}
-#endif
 			pOutSample->Release();
 			if (FAILED(hr))
 				break;
