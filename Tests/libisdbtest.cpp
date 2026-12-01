@@ -2532,6 +2532,449 @@ TEST_CASE("LATM downmix output", "[windows][audio][latm][downmix]")
 	}
 }
 
+TEST_CASE("LATM downmix preset changes apply during playback", "[windows][audio][latm][downmix]")
+{
+	SpatialTestDecoder Decoder;
+	REQUIRE(Decoder.Open());
+	REQUIRE(Decoder.SetDownmixChannels(2));
+
+	// L = 0.5, R = 0.25 の一定値のステレオフレーム
+	AVFrame *pFrame = av_frame_alloc();
+	REQUIRE(pFrame != nullptr);
+	const AVChannelLayout Stereo = AV_CHANNEL_LAYOUT_STEREO;
+	REQUIRE(av_channel_layout_copy(&pFrame->ch_layout, &Stereo) == 0);
+	pFrame->format = AV_SAMPLE_FMT_FLTP;
+	pFrame->sample_rate = 48000;
+	pFrame->nb_samples = 256;
+	REQUIRE(av_frame_get_buffer(pFrame, 0) == 0);
+	std::fill_n(reinterpret_cast<float *>(pFrame->extended_data[0]), 256, 0.5f);
+	std::fill_n(reinterpret_cast<float *>(pFrame->extended_data[1]), 256, 0.25f);
+
+	const auto Convert = [&]() {
+		LibISDB::DirectShow::AudioDecoder::DecodeFrameInfo Info;
+		REQUIRE(Decoder.ConvertFrame(pFrame, &Info));
+		REQUIRE(Info.Info.ChannelCount == 2);
+		REQUIRE(Info.SampleCount > 0);
+		const int16_t *pPCM = reinterpret_cast<const int16_t *>(Info.pData);
+		// 変換開始直後を避けて、最後のサンプルを見る
+		const size_t Last = (Info.SampleCount - 1) * 2;
+		return std::make_pair(int(pPCM[Last]), int(pPCM[Last + 1]));
+	};
+
+	{
+		const TempPresetFile File(
+			"[Preset:2ch]\n"
+			"Gain=1.0\n"
+			"FL=FL\n"
+			"FR=FR\n");
+		REQUIRE(Decoder.SetDownmixPreset(File.Get(), nullptr));
+		const auto [L, R] = Convert();
+		CHECK(std::abs(L - 16384) <= 2);
+		CHECK(std::abs(R - 8192) <= 2);
+	}
+
+	{
+		// 再生中に左右を入れ替えるプリセットへ変更する
+		const TempPresetFile File(
+			"[Preset:2ch]\n"
+			"Gain=1.0\n"
+			"FL=FR\n"
+			"FR=FL\n");
+		REQUIRE(Decoder.SetDownmixPreset(File.Get(), nullptr));
+		const auto [L, R] = Convert();
+		CHECK(std::abs(L - 8192) <= 2);
+		CHECK(std::abs(R - 16384) <= 2);
+	}
+
+	av_frame_free(&pFrame);
+}
+
+TEST_CASE("LATM marks the frame after a decode error as a discontinuity", "[windows][audio][latm]")
+{
+	LibISDB::DirectShow::AACDecoder_LATM Decoder;
+	REQUIRE(Decoder.Open());
+	LibISDB::DirectShow::AudioDecoder::DecodeFrameInfo Info;
+
+	const auto Good = MakeSilentLOASFrame();
+	// 正しい LOAS ヘッダだが、中身は前回の設定を使う指定のあと長さ情報が途切れている
+	const std::vector<std::uint8_t> Broken = {0x56, 0xE0, 0x08, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF};
+
+	const auto DecodeGood = [&]() {
+		std::size_t Size = Good.size();
+		REQUIRE(Decoder.Decode(Good.data(), &Size, &Info));
+		REQUIRE(Size == Good.size());
+		return Info.Discontinuity;
+	};
+
+	CHECK_FALSE(DecodeGood());
+	CHECK_FALSE(DecodeGood());
+
+	std::size_t Size = Broken.size();
+	CHECK_FALSE(Decoder.Decode(Broken.data(), &Size, &Info));
+	CHECK(Size == Broken.size());
+
+	CHECK(DecodeGood());
+	CHECK_FALSE(DecodeGood());
+}
+
+#include "../LibISDB/Windows/Viewer/DirectShow/AudioDecoders/AACDecoder_FFmpeg.hpp"
+
+namespace
+{
+
+// 無音の AAC LC の ADTS フレームを作る。
+// Front / Back はそれぞれ前方・後方の要素が CPE かどうかの並び。
+// ChannelConfig が 0 なら先頭の PCE (program_config_element) でチャンネル構成を示し、
+// 0 以外ならその channel_configuration とする (要素の並びは規格の構成と合わせること)
+std::vector<std::uint8_t> MakeSilentADTSFrame(
+	std::initializer_list<bool> Front, std::initializer_list<bool> Back,
+	unsigned int ChannelConfig = 0)
+{
+	std::vector<std::uint8_t> Payload;
+	unsigned int BitPos = 0;
+	const auto Bits = [&](unsigned int Value, unsigned int Count) {
+		for (unsigned int i = Count; i > 0; i--) {
+			if (BitPos % 8 == 0)
+				Payload.push_back(0);
+			Payload.back() |= ((Value >> (i - 1)) & 1) << (7 - BitPos % 8);
+			BitPos++;
+		}
+	};
+	const auto ICSInfo = [&]() {
+		Bits(0, 1); // ics_reserved_bit
+		Bits(0, 2); // ONLY_LONG_SEQUENCE
+		Bits(0, 1); // window_shape
+		Bits(0, 6); // max_sfb: no spectral bands
+		Bits(0, 1); // predictor_data_present
+	};
+	const auto SCE = [&](unsigned int Tag) {
+		Bits(0, 3); // ID_SCE
+		Bits(Tag, 4);
+		Bits(100, 8); // global_gain
+		ICSInfo();
+		Bits(0, 3); // pulse, TNS and gain control flags
+	};
+	const auto CPE = [&](unsigned int Tag) {
+		Bits(1, 3); // ID_CPE
+		Bits(Tag, 4);
+		Bits(1, 1); // common_window
+		ICSInfo();
+		Bits(0, 2); // ms_mask_present
+		for (int ch = 0; ch < 2; ch++) {
+			Bits(100, 8); // global_gain
+			Bits(0, 3); // pulse, TNS and gain control flags
+		}
+	};
+
+	// 要素ごとに、SCE と CPE で別々に element_instance_tag を振る
+	struct Element { bool IsCPE; unsigned int Tag; };
+	std::vector<Element> FrontElements, BackElements;
+	unsigned int SCETag = 0, CPETag = 0;
+	for (const bool IsCPE : Front)
+		FrontElements.push_back({IsCPE, IsCPE ? CPETag++ : SCETag++});
+	for (const bool IsCPE : Back)
+		BackElements.push_back({IsCPE, IsCPE ? CPETag++ : SCETag++});
+
+	if (ChannelConfig == 0) {
+		Bits(5, 3); // ID_PCE
+		Bits(0, 4); // element_instance_tag
+		Bits(1, 2); // object_type: AAC LC
+		Bits(3, 4); // sampling_frequency_index: 48kHz
+		Bits(static_cast<unsigned int>(FrontElements.size()), 4);
+		Bits(0, 4); // num_side_channel_elements
+		Bits(static_cast<unsigned int>(BackElements.size()), 4);
+		Bits(0, 2); // num_lfe_channel_elements
+		Bits(0, 3); // num_assoc_data_elements
+		Bits(0, 4); // num_valid_cc_elements
+		Bits(0, 3); // mono / stereo / matrix mixdown present
+		for (const Element &e : FrontElements) {
+			Bits(e.IsCPE, 1);
+			Bits(e.Tag, 4);
+		}
+		for (const Element &e : BackElements) {
+			Bits(e.IsCPE, 1);
+			Bits(e.Tag, 4);
+		}
+		while (BitPos % 8 != 0) // byte_alignment
+			Bits(0, 1);
+		Bits(0, 8); // comment_field_bytes
+	}
+
+	for (const Element &e : FrontElements)
+		e.IsCPE ? CPE(e.Tag) : SCE(e.Tag);
+	for (const Element &e : BackElements)
+		e.IsCPE ? CPE(e.Tag) : SCE(e.Tag);
+	Bits(7, 3); // ID_END
+
+	const unsigned int FrameLength = 7 + static_cast<unsigned int>(Payload.size());
+	std::vector<std::uint8_t> Frame = {
+		0xFF,
+		0xF1,                                          // MPEG-4, layer 0, no CRC
+		static_cast<std::uint8_t>((1 << 6) | (3 << 2) | (ChannelConfig >> 2)), // LC, 48kHz
+		static_cast<std::uint8_t>(((ChannelConfig & 3) << 6) | (FrameLength >> 11)),
+		static_cast<std::uint8_t>(FrameLength >> 3),
+		static_cast<std::uint8_t>(((FrameLength & 7) << 5) | 0x1F), // buffer fullness 0x7FF
+		0xFC,
+	};
+	Frame.insert(Frame.end(), Payload.begin(), Payload.end());
+	return Frame;
+}
+
+}
+
+TEST_CASE("FFmpeg AAC 3 to 5 channel output is converted to 5.1ch", "[windows][audio][aac][ffmpeg]")
+{
+	struct LayoutCase {
+		const char *pName;
+		std::vector<std::uint8_t> Frame;
+		int Channels;
+	};
+	const LayoutCase Cases[] = {
+		{"3/0", MakeSilentADTSFrame({false, true}, {}),      3}, // C, L/R
+		{"2/1", MakeSilentADTSFrame({true},        {false}), 3}, // L/R, S
+		{"3/1", MakeSilentADTSFrame({false, true}, {false}), 4}, // C, L/R, S
+		{"3/2", MakeSilentADTSFrame({false, true}, {true}),  5}, // C, L/R, LS/RS
+	};
+
+	for (const LayoutCase &Case : Cases) {
+		INFO(Case.pName);
+
+		LibISDB::DirectShow::AACDecoder_FFmpeg Decoder;
+		REQUIRE(Decoder.Open());
+
+		const auto &Frame = Case.Frame;
+		std::vector<std::uint8_t> Input;
+		for (int i = 0; i < 3; i++)
+			Input.insert(Input.end(), Frame.begin(), Frame.end());
+
+		LibISDB::DirectShow::AudioDecoder::DecodeFrameInfo Info;
+		bool Decoded = false;
+		std::size_t Pos = 0;
+		while (!Decoded && (Pos < Input.size())) {
+			std::size_t Size = Input.size() - Pos;
+			Decoded = Decoder.Decode(Input.data() + Pos, &Size, &Info);
+			REQUIRE(Size > 0);
+			Pos += Size;
+		}
+		REQUIRE(Decoded);
+
+		CHECK(Info.Info.ChannelCount == 6);
+		CHECK(Info.Info.OriginalChannelCount == Case.Channels);
+		CHECK(Info.Info.Frequency == 48000);
+		REQUIRE(Info.SampleCount == 1024);
+
+		const int16_t *pPCM = reinterpret_cast<const int16_t *>(Info.pData);
+		CHECK(std::all_of(pPCM, pPCM + Info.SampleCount * 6, [](int16_t s) { return s == 0; }));
+	}
+}
+
+#include "../LibISDB/Windows/Viewer/DirectShow/AudioDecoders/AACDecoder_FAAD2.hpp"
+#include "../LibISDB/Windows/Viewer/DirectShow/AudioDecoders/AACDecoder_FDK.hpp"
+
+TEST_CASE("ADTS channel configurations 3 to 5 reach the decoders", "[windows][audio][aac][adts]")
+{
+	SECTION("The parser accepts 3/0, 3/1 and 3/2 and still rejects 7") {
+		for (const unsigned int Config : {3U, 4U, 5U, 7U}) {
+			INFO("channel_configuration " << Config);
+			// 7 の要素の並びは使わないので、中身は 5 と同じでよい
+			const auto Frame = (Config == 3) ? MakeSilentADTSFrame({false, true}, {}, 3)
+			                 : (Config == 4) ? MakeSilentADTSFrame({false, true}, {false}, 4)
+			                 : MakeSilentADTSFrame({false, true}, {true}, Config);
+			std::vector<std::uint8_t> Input(Frame);
+			Input.insert(Input.end(), Frame.begin(), Frame.end());
+
+			LibISDB::ADTSParser Parser(nullptr);
+			LibISDB::ADTSFrame *pFrame = nullptr;
+			std::size_t Size = Input.size();
+			const bool Stored = Parser.StoreES(Input.data(), &Size, &pFrame);
+			if (Config == 7) {
+				CHECK_FALSE(Stored);
+			} else {
+				REQUIRE(Stored);
+				REQUIRE(pFrame != nullptr);
+				CHECK(pFrame->GetChannelConfig() == Config);
+			}
+		}
+	}
+
+	struct LayoutCase {
+		const char *pName;
+		std::vector<std::uint8_t> Frame;
+		int Channels;
+	};
+	const LayoutCase Cases[] = {
+		{"3/0", MakeSilentADTSFrame({false, true}, {},      3), 3},
+		{"3/1", MakeSilentADTSFrame({false, true}, {false}, 4), 4},
+		{"3/2", MakeSilentADTSFrame({false, true}, {true},  5), 5},
+	};
+
+	const auto CheckDecoder = [&](LibISDB::DirectShow::AudioDecoder &Decoder, const LayoutCase &Case) {
+		REQUIRE(Decoder.Open());
+
+		std::vector<std::uint8_t> Input;
+		for (int i = 0; i < 3; i++)
+			Input.insert(Input.end(), Case.Frame.begin(), Case.Frame.end());
+
+		LibISDB::DirectShow::AudioDecoder::DecodeFrameInfo Info;
+		bool Decoded = false;
+		std::size_t Pos = 0;
+		while (!Decoded && (Pos < Input.size())) {
+			std::size_t Size = Input.size() - Pos;
+			Decoded = Decoder.Decode(Input.data() + Pos, &Size, &Info);
+			REQUIRE(Size > 0);
+			Pos += Size;
+		}
+		REQUIRE(Decoded);
+
+		CHECK(Info.Info.ChannelCount == 6);
+		CHECK(Info.Info.OriginalChannelCount == Case.Channels);
+		REQUIRE(Info.SampleCount > 0);
+		const int16_t *pPCM = reinterpret_cast<const int16_t *>(Info.pData);
+		CHECK(std::all_of(pPCM, pPCM + Info.SampleCount * 6, [](int16_t s) { return s == 0; }));
+	};
+
+	for (const LayoutCase &Case : Cases) {
+		INFO(Case.pName);
+		SECTION(std::string("FAAD2 ") + Case.pName) {
+			LibISDB::DirectShow::AACDecoder_FAAD2 Decoder;
+			CheckDecoder(Decoder, Case);
+		}
+		SECTION(std::string("FFmpeg ") + Case.pName) {
+			LibISDB::DirectShow::AACDecoder_FFmpeg Decoder;
+			CheckDecoder(Decoder, Case);
+		}
+#ifdef LIBISDB_HAS_FDK_AAC
+		SECTION(std::string("FDK ") + Case.pName) {
+			LibISDB::DirectShow::AACDecoder_FDK Decoder;
+			CheckDecoder(Decoder, Case);
+		}
+#endif
+	}
+}
+
+#ifdef LIBISDB_HAS_FDK_AAC
+
+TEST_CASE("FDK AAC 3 to 5 channel output is expanded to the 6ch layout", "[windows][audio][aac][fdk]")
+{
+	using LibISDB::DirectShow::AACDecoder_FDK;
+	using LibISDB::DirectShow::AudioDecoder;
+
+	// FDK_audio.h の AUDIO_CHANNEL_TYPE
+	constexpr int Front = 1, Side = 2, Back = 3, LFE = 4, FrontTop = 0x11;
+
+	AACDecoder_FDK Decoder;
+	int ChannelMap[6];
+	REQUIRE(Decoder.GetChannelMap(6, ChannelMap));
+	const int OutFL  = ChannelMap[AudioDecoder::CHANNEL_6_FL];
+	const int OutFR  = ChannelMap[AudioDecoder::CHANNEL_6_FR];
+	const int OutFC  = ChannelMap[AudioDecoder::CHANNEL_6_FC];
+	const int OutLFE = ChannelMap[AudioDecoder::CHANNEL_6_LFE];
+	const int OutBL  = ChannelMap[AudioDecoder::CHANNEL_6_BL];
+	const int OutBR  = ChannelMap[AudioDecoder::CHANNEL_6_BR];
+
+	SECTION("ARIB 2/1 (aacdecoder_lib.h example)") {
+		const int Types[] = {Front, Front, Back};
+		const uint8_t Indices[] = {0, 1, 0};
+		const int16_t Src[] = {100, 200, 10000};
+		int16_t Dst[6];
+		REQUIRE(AACDecoder_FDK::ExpandTo6Channels(Src, 3, Types, Indices, 1, Dst));
+		CHECK(Dst[OutFL] == 100);
+		CHECK(Dst[OutFR] == 200);
+		CHECK(Dst[OutBL] == 7070);
+		CHECK(Dst[OutBR] == 7070);
+		CHECK(Dst[OutFC] == 0);
+		CHECK(Dst[OutLFE] == 0);
+	}
+
+	SECTION("3/2 in WAV order") {
+		const int Types[] = {Front, Front, Front, Back, Back};
+		const uint8_t Indices[] = {1, 2, 0, 0, 1};
+		const int16_t Src[] = {1, 2, 3, 4, 5, -1, -2, -3, -4, -5};
+		int16_t Dst[12];
+		REQUIRE(AACDecoder_FDK::ExpandTo6Channels(Src, 5, Types, Indices, 2, Dst));
+		for (int i = 0; i < 2; i++) {
+			const int Sign = (i == 0) ? 1 : -1;
+			const int16_t *p = Dst + i * 6;
+			CHECK(p[OutFL] == 1 * Sign);
+			CHECK(p[OutFR] == 2 * Sign);
+			CHECK(p[OutFC] == 3 * Sign);
+			CHECK(p[OutBL] == 4 * Sign);
+			CHECK(p[OutBR] == 5 * Sign);
+			CHECK(p[OutLFE] == 0);
+		}
+	}
+
+	SECTION("3/0 and side surrounds") {
+		const int Types[] = {Front, Front, Front, Side, Side};
+		const uint8_t Indices[] = {1, 2, 0, 0, 1};
+		const int16_t Src[] = {1, 2, 3, 4, 5};
+		int16_t Dst[6];
+		REQUIRE(AACDecoder_FDK::ExpandTo6Channels(Src, 3, Types, Indices, 1, Dst));
+		CHECK(Dst[OutFL] == 1);
+		CHECK(Dst[OutFR] == 2);
+		CHECK(Dst[OutFC] == 3);
+		CHECK(Dst[OutBL] == 0);
+		REQUIRE(AACDecoder_FDK::ExpandTo6Channels(Src, 5, Types, Indices, 1, Dst));
+		CHECK(Dst[OutBL] == 4);
+		CHECK(Dst[OutBR] == 5);
+	}
+
+	SECTION("2/0 + LFE") {
+		const int Types[] = {Front, Front, LFE};
+		const uint8_t Indices[] = {0, 1, 0};
+		const int16_t Src[] = {7, 8, 9};
+		int16_t Dst[6];
+		REQUIRE(AACDecoder_FDK::ExpandTo6Channels(Src, 3, Types, Indices, 1, Dst));
+		CHECK(Dst[OutFL] == 7);
+		CHECK(Dst[OutFR] == 8);
+		CHECK(Dst[OutLFE] == 9);
+		CHECK(Dst[OutFC] == 0);
+	}
+
+	SECTION("Layouts that don't fit are rejected") {
+		const int16_t Src[5] = {};
+		int16_t Dst[6];
+		const int TopTypes[] = {Front, Front, FrontTop};
+		const int SideAndBack[] = {Front, Front, Side, Back};
+		const int DuplicateTypes[] = {Front, Front, Front};
+		const uint8_t Indices3[] = {0, 1, 0};
+		const uint8_t Indices4[] = {0, 1, 0, 0};
+		const uint8_t DuplicateIndices[] = {0, 0, 1};
+		CHECK_FALSE(AACDecoder_FDK::ExpandTo6Channels(Src, 3, TopTypes, Indices3, 1, Dst));
+		CHECK_FALSE(AACDecoder_FDK::ExpandTo6Channels(Src, 4, SideAndBack, Indices4, 1, Dst));
+		CHECK_FALSE(AACDecoder_FDK::ExpandTo6Channels(Src, 3, DuplicateTypes, DuplicateIndices, 1, Dst));
+	}
+}
+
+#endif // LIBISDB_HAS_FDK_AAC
+
+TEST_CASE("LATM downmix presets reject non-finite gains", "[windows][audio][latm][downmix]")
+{
+	const TempPresetFile File(
+		"[Preset:Test2ch]\n"
+		"Gain=nan\n"
+		"FL=FL:inf,FR:0.5\n"
+		"FR=FR:1e999,FL:-6dB\n");
+
+	LatmDownmix::Matrix Matrix;
+	REQUIRE(LatmDownmix::LoadPresetFromFile(File.Get(), L"Test2ch", &Matrix));
+	REQUIRE(Matrix.OutputChannels.size() == 2);
+
+	// 不正な Gain= は無視され、既定値のまま
+	CHECK(Matrix.OutputGain == 0.9f);
+
+	// inf / 1e999 の経路は捨てられ、正しい経路だけが残る
+	const auto &FL = Matrix.OutputChannels[0].Routes;
+	REQUIRE(FL.size() == 1);
+	CHECK(FL[0].InputChannel == AV_CHAN_FRONT_RIGHT);
+	CHECK(FL[0].Gain == 0.5f);
+
+	const auto &FR = Matrix.OutputChannels[1].Routes;
+	REQUIRE(FR.size() == 1);
+	CHECK(FR[0].InputChannel == AV_CHAN_FRONT_LEFT);
+	CHECK(std::abs(FR[0].Gain - 0.501187f) < 0.0001f);
+}
+
 #endif
 
 

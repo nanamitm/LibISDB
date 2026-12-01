@@ -67,7 +67,9 @@ bool ADTSFrame::ParseHeader()
 		return false; // 未定義のプロファイル
 	if (m_Header.SamplingFreqIndex > 0x0B)
 		return false; // 未定義のサンプリング周波数
-	if ((m_Header.ChannelConfig >= 3) && (m_Header.ChannelConfig != 6))
+	// 3/0 (3), 3/1 (4), 3/2 (5) も受け付ける。7 (7.1ch) は ARIB では使われず、
+	// デコーダの出力を下流のチャンネル配置に合わせられないので受け付けない
+	if (m_Header.ChannelConfig == 7)
 		return false; // チャンネル数異常
 	if (m_Header.FrameLength < (m_Header.ProtectionAbsent ? 7 : 9))
 		return false; // フレーム長異常

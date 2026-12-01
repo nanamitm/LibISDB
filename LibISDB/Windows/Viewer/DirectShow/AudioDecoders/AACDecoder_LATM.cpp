@@ -103,6 +103,7 @@ bool AACDecoder_LATM::Open()
 
 	ClearAudioInfo();
 	m_LOASBuffer.clear();
+	m_DecodeError = false;
 
 	constexpr size_t PCM_BUFFER_SIZE = 24 * sizeof(int16_t) * 4096;
 	if (m_PCMBuffer.AllocateBuffer(PCM_BUFFER_SIZE) < PCM_BUFFER_SIZE) {
@@ -135,6 +136,7 @@ bool AACDecoder_LATM::Reset()
 
 	ClearAudioInfo();
 	m_LOASBuffer.clear();
+	m_DecodeError = false;
 
 	return true;
 }
@@ -205,6 +207,9 @@ bool AACDecoder_LATM::SetDownmixPreset(const CharType *pFileName, const CharType
 
 void AACDecoder_LATM::ResolveMatrix()
 {
+	// 係数行列は SwrContext の構築時に設定するので、マトリクスが変わったら作り直させる
+	::swr_free(&m_pSwrContext);
+
 	m_Matrix.reset();
 
 	if (m_DownmixChannels == 0)
@@ -407,6 +412,10 @@ bool AACDecoder_LATM::Decode(const uint8_t *pData, size_t *pDataSize, ReturnArg<
 		m_LOASBuffer.clear();
 		*pDataSize = Pos;
 
+		// デコードに失敗したフレームの次に出力するフレームは不連続とする
+		// (成功時は ConvertFrame() が m_DecodeError を Discontinuity として返す)
+		m_DecodeError = !OK;
+
 		return OK;
 	}
 
@@ -556,7 +565,7 @@ bool AACDecoder_LATM::ConvertFrame(const AVFrame *pFrame, ReturnArg<DecodeFrameI
 	Info->pData = m_PCMBuffer.GetBuffer();
 	Info->SampleCount = static_cast<size_t>(Converted);
 	Info->Info = m_AudioInfo;
-	Info->Discontinuity = false;
+	Info->Discontinuity = m_DecodeError;
 
 	return true;
 }
