@@ -118,6 +118,8 @@ namespace LibISDB::DirectShow
 		/** m_pSwrContext を構築した時点の m_DownmixChannels */
 		int m_SwrDownmixChannels;
 		bool m_Mpc22Point2Output = false;
+		/** 前回のフレームのデコードに失敗した (次のフレームを不連続とする) */
+		bool m_DecodeError = false;
 		/** ダウンミックスに使うチャンネルマトリクス。未解決なら空 */
 		std::unique_ptr<LatmDownmix::Matrix> m_Matrix;
 		String m_PresetFileName;

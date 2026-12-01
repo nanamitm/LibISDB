@@ -163,9 +163,14 @@ namespace
 		if ((pEnd == Value.c_str()) || (*pEnd != LIBISDB_STR('\0')))
 			return false;
 
-		*pGain = IsDecibel
+		const float Gain = IsDecibel
 			? static_cast<float>(std::pow(10.0, Num / 20.0))
 			: static_cast<float>(Num);
+		// "inf" や "nan"、float に収まらない値 (1e999 等) は係数として使えない
+		if (!std::isfinite(Gain))
+			return false;
+
+		*pGain = Gain;
 		return true;
 	}
 

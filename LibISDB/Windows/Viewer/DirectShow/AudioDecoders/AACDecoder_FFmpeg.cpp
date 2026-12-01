@@ -249,6 +249,11 @@ bool AACDecoder_FFmpeg::DecodeFrame(const ADTSFrame *pFrame, ReturnArg<DecodeFra
 	if ((Channels <= 0) || (SampleRate <= 0))
 		return false;
 
+	// AudioDecoderFilter が扱えるのは 1/2/6ch なので、3〜5ch (3/0, 3/1, 3/2, 2/0+LFE 等) は
+	// 5.1ch の配置 (FL, FR, FC, LFE, BL, BR) に変換する。存在しないチャンネルは無音になり、
+	// 後方中央は libswresample が BL / BR に振り分ける
+	const int OutChannels = ((Channels >= 3) && (Channels <= 5)) ? 6 : Channels;
+
 	// FFmpeg の AAC デコーダはプレーナ float (AV_SAMPLE_FMT_FLTP) で出力する。
 	// FAAD2 / FDK AAC と同じ、インタリーブされた 16bit PCM に変換して
 	// 下流に渡す。
@@ -259,7 +264,11 @@ bool AACDecoder_FFmpeg::DecodeFrame(const ADTSFrame *pFrame, ReturnArg<DecodeFra
 		}
 
 		AVChannelLayout OutLayout;
-		::av_channel_layout_default(&OutLayout, Channels);
+		if (OutChannels != Channels) {
+			OutLayout = AV_CHANNEL_LAYOUT_5POINT1_BACK;
+		} else {
+			::av_channel_layout_default(&OutLayout, Channels);
+		}
 
 		SwrContext *pSwr = nullptr;
 		Ret = ::swr_alloc_set_opts2(
@@ -280,7 +289,7 @@ bool AACDecoder_FFmpeg::DecodeFrame(const ADTSFrame *pFrame, ReturnArg<DecodeFra
 	}
 
 	const size_t RequiredSize =
-		static_cast<size_t>(Channels) * sizeof(int16_t) * static_cast<size_t>(m_pFrame->nb_samples);
+		static_cast<size_t>(OutChannels) * sizeof(int16_t) * static_cast<size_t>(m_pFrame->nb_samples);
 	if (m_PCMBuffer.GetBufferSize() < RequiredSize) {
 		if (m_PCMBuffer.AllocateBuffer(RequiredSize) < RequiredSize)
 			return false;
@@ -295,7 +304,7 @@ bool AACDecoder_FFmpeg::DecodeFrame(const ADTSFrame *pFrame, ReturnArg<DecodeFra
 		return false;
 
 	m_AudioInfo.Frequency = SampleRate;
-	m_AudioInfo.ChannelCount = Channels;
+	m_AudioInfo.ChannelCount = OutChannels;
 	m_AudioInfo.OriginalChannelCount = Channels;
 	m_AudioInfo.DualMono = (Channels == 2) && (m_LastChannelConfig == 0);
 
