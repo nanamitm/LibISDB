@@ -1310,6 +1310,259 @@ TEST_CASE("COMPointer move keeps reference counts balanced", "[windows][com]")
 #endif
 
 
+#include "../LibISDB/Filters/AnalyzerFilter.hpp"
+#include <chrono>
+#include <string>
+#include <thread>
+
+namespace
+{
+
+// Wraps one PSI section in a single TS packet (payload_unit_start, pointer_field 0)
+// after appending a valid CRC_32.
+LibISDB::TSPacket MakePSIPacket(std::uint16_t PID, std::vector<std::uint8_t> Section)
+{
+	const std::uint32_t CRC = LibISDB::CRC32MPEG2::Calc(Section.data(), Section.size());
+	Section.push_back(static_cast<std::uint8_t>(CRC >> 24));
+	Section.push_back(static_cast<std::uint8_t>(CRC >> 16));
+	Section.push_back(static_cast<std::uint8_t>(CRC >> 8));
+	Section.push_back(static_cast<std::uint8_t>(CRC));
+
+	std::uint8_t Raw[188];
+	std::fill(std::begin(Raw), std::end(Raw), 0xFF_u8);
+	Raw[0] = 0x47;
+	Raw[1] = static_cast<std::uint8_t>(0x40 | (PID >> 8));
+	Raw[2] = static_cast<std::uint8_t>(PID);
+	Raw[3] = 0x10;
+	Raw[4] = 0x00;
+	std::copy(Section.begin(), Section.end(), Raw + 5);
+
+	LibISDB::TSPacket Packet;
+	REQUIRE(Packet.SetData(Raw, sizeof(Raw)) == sizeof(Raw));
+	REQUIRE(Packet.ParsePacket() == LibISDB::TSPacket::ParseResult::OK);
+	return Packet;
+}
+
+class LockProbeAnalyzer
+	: public LibISDB::AnalyzerFilter
+{
+public:
+	// Tries to take the filter lock from another thread. Returns false if
+	// someone (e.g. the thread that is calling a listener) holds it.
+	bool CanLockFromOtherThread()
+	{
+		bool Locked = false;
+		std::thread Thread([&]() {
+			Locked = m_FilterLock.TryLock(std::chrono::milliseconds(500));
+			if (Locked)
+				m_FilterLock.Unlock();
+		});
+		Thread.join();
+		return Locked;
+	}
+};
+
+class CountingSink
+	: public LibISDB::SingleInputFilter
+{
+public:
+	const LibISDB::CharType * GetObjectName() const noexcept override { return LIBISDB_STR("CountingSink"); }
+
+	int PacketCount = 0;
+
+protected:
+	bool ProcessData(LibISDB::DataStream *pData) override
+	{
+		PacketCount++;
+		return true;
+	}
+};
+
+class LockProbeListener
+	: public LibISDB::AnalyzerFilter::EventListener
+{
+public:
+	LockProbeListener(LockProbeAnalyzer &Analyzer, CountingSink &Sink)
+		: m_Analyzer(Analyzer)
+		, m_Sink(Sink)
+	{
+	}
+
+	void OnPATUpdated(LibISDB::AnalyzerFilter *pAnalyzer) override
+	{
+		Record("PAT");
+		TransportStreamID = pAnalyzer->GetTransportStreamID();
+	}
+
+	void OnPMTUpdated(LibISDB::AnalyzerFilter *pAnalyzer, std::uint16_t ServiceID) override
+	{
+		Record("PMT:" + std::to_string(ServiceID));
+		PCRPID = pAnalyzer->GetPCRPID(pAnalyzer->GetServiceIndexByID(ServiceID));
+	}
+
+	std::vector<std::string> Events;
+	std::vector<bool> LockFree;
+	std::vector<int> SinkPacketCount;
+	std::uint16_t TransportStreamID = LibISDB::TRANSPORT_STREAM_ID_INVALID;
+	std::uint16_t PCRPID = LibISDB::PID_INVALID;
+
+private:
+	void Record(std::string Name)
+	{
+		Events.push_back(std::move(Name));
+		LockFree.push_back(m_Analyzer.CanLockFromOtherThread());
+		SinkPacketCount.push_back(m_Sink.PacketCount);
+	}
+
+	LockProbeAnalyzer &m_Analyzer;
+	CountingSink &m_Sink;
+};
+
+}
+
+TEST_CASE("AnalyzerFilter notifies listeners without holding the filter lock", "[filter][analyzer]")
+{
+	LockProbeAnalyzer Analyzer;
+	CountingSink Sink;
+	REQUIRE(Analyzer.SetOutputFilter(&Sink, Sink.GetInputSink()));
+	LockProbeListener Listener(Analyzer, Sink);
+	REQUIRE(Analyzer.AddEventListener(&Listener));
+
+	// PAT: transport_stream_id 0x1234, program 0x0101 -> PMT PID 0x0100
+	LibISDB::TSPacket PAT = MakePSIPacket(0x0000, {
+		0x00, 0xB0, 13, 0x12, 0x34, 0xC1, 0x00, 0x00,
+		0x01, 0x01, 0xE1, 0x00});
+	// PMT: program 0x0101, PCR PID 0x0111, one MPEG-2 video ES on 0x0111
+	LibISDB::TSPacket PMT = MakePSIPacket(0x0100, {
+		0x02, 0xB0, 18, 0x01, 0x01, 0xC1, 0x00, 0x00,
+		0xE1, 0x11, 0xF0, 0x00,
+		0x02, 0xE1, 0x11, 0xF0, 0x00});
+
+	LibISDB::SingleDataStream<LibISDB::TSPacket> PATStream(&PAT);
+	Analyzer.ReceiveData(&PATStream);
+	LibISDB::SingleDataStream<LibISDB::TSPacket> PMTStream(&PMT);
+	Analyzer.ReceiveData(&PMTStream);
+
+	REQUIRE(Listener.Events == std::vector<std::string>{"PAT", "PMT:257"});
+
+	// The listener is called after the lock is released, so another thread
+	// (e.g. a UI thread holding TSEngine's lock) can take it meanwhile.
+	CHECK(Listener.LockFree == std::vector<bool>{true, true});
+
+	// Events are sent after the packet has been fully processed and passed on.
+	CHECK(Listener.SinkPacketCount == std::vector<int>{1, 2});
+
+	CHECK(Listener.TransportStreamID == 0x1234);
+	CHECK(Listener.PCRPID == 0x0111);
+
+	Analyzer.RemoveEventListener(&Listener);
+}
+
+
+
+namespace
+{
+
+// Root of a test graph: plays the part of a source filter's streaming thread,
+// which calls OutputData() without holding any filter lock.
+class PushSource
+	: public LibISDB::SingleOutputFilter
+{
+public:
+	const LibISDB::CharType * GetObjectName() const noexcept override { return LIBISDB_STR("PushSource"); }
+
+	void Push(LibISDB::TSPacket &Packet)
+	{
+		OutputData(&Packet);
+	}
+};
+
+// Pass-through filter that, like TSPacketParserFilter, holds its m_FilterLock
+// while it outputs data to the downstream filter.
+class LockingPassThrough
+	: public LibISDB::SingleIOFilter
+{
+public:
+	const LibISDB::CharType * GetObjectName() const noexcept override { return LIBISDB_STR("LockingPassThrough"); }
+
+	bool CanLockFromOtherThread()
+	{
+		bool Locked = false;
+		std::thread Thread([&]() {
+			Locked = m_FilterLock.TryLock(std::chrono::milliseconds(500));
+			if (Locked)
+				m_FilterLock.Unlock();
+		});
+		Thread.join();
+		return Locked;
+	}
+};
+
+class UpstreamLockProbeListener
+	: public LibISDB::AnalyzerFilter::EventListener
+{
+public:
+	UpstreamLockProbeListener(LockingPassThrough &Upstream, LockProbeAnalyzer &Analyzer)
+		: m_Upstream(Upstream)
+		, m_Analyzer(Analyzer)
+	{
+	}
+
+	void OnPATUpdated(LibISDB::AnalyzerFilter *pAnalyzer) override { Record("PAT"); }
+	void OnPMTUpdated(LibISDB::AnalyzerFilter *pAnalyzer, std::uint16_t ServiceID) override { Record("PMT:" + std::to_string(ServiceID)); }
+
+	std::vector<std::string> Events;
+	std::vector<bool> UpstreamLockFree;
+	std::vector<bool> AnalyzerLockFree;
+
+private:
+	void Record(std::string Name)
+	{
+		Events.push_back(std::move(Name));
+		UpstreamLockFree.push_back(m_Upstream.CanLockFromOtherThread());
+		AnalyzerLockFree.push_back(m_Analyzer.CanLockFromOtherThread());
+	}
+
+	LockingPassThrough &m_Upstream;
+	LockProbeAnalyzer &m_Analyzer;
+};
+
+}
+
+TEST_CASE("AnalyzerFilter notifies listeners after upstream filters release their locks", "[filter][analyzer]")
+{
+	PushSource Source;
+	LockingPassThrough Upstream;
+	LockProbeAnalyzer Analyzer;
+	REQUIRE(Source.SetOutputFilter(&Upstream, Upstream.GetInputSink()));
+	REQUIRE(Upstream.SetOutputFilter(&Analyzer, Analyzer.GetInputSink()));
+
+	UpstreamLockProbeListener Listener(Upstream, Analyzer);
+	REQUIRE(Analyzer.AddEventListener(&Listener));
+
+	LibISDB::TSPacket PAT = MakePSIPacket(0x0000, {
+		0x00, 0xB0, 13, 0x12, 0x34, 0xC1, 0x00, 0x00,
+		0x01, 0x01, 0xE1, 0x00});
+	LibISDB::TSPacket PMT = MakePSIPacket(0x0100, {
+		0x02, 0xB0, 18, 0x01, 0x01, 0xC1, 0x00, 0x00,
+		0xE1, 0x11, 0xF0, 0x00,
+		0x02, 0xE1, 0x11, 0xF0, 0x00});
+
+	Source.Push(PAT);
+	REQUIRE(Listener.Events == std::vector<std::string>{"PAT"});
+	Source.Push(PMT);
+	REQUIRE(Listener.Events == std::vector<std::string>{"PAT", "PMT:257"});
+
+	// A UI thread that holds TSEngine's lock and then takes an upstream filter's
+	// lock (or the analyzer's) must not be blocked by the streaming thread
+	// while it is inside the listener.
+	CHECK(Listener.UpstreamLockFree == std::vector<bool>{true, true});
+	CHECK(Listener.AnalyzerLockFree == std::vector<bool>{true, true});
+
+	Analyzer.RemoveEventListener(&Listener);
+}
+
+
 #include "../LibISDB/Base/DataStreamer.hpp"
 
 namespace
