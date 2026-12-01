@@ -356,12 +356,12 @@ bool BonDriverSourceFilter::CloseTuner()
 		Request.Type = StreamingRequest::RequestType::End;
 		AddRequest(Request);
 		if (!Wait(std::chrono::milliseconds(5 * 1000))) {
-			// スレッド強制終了
-			Log(Logger::LogType::Warning, LIBISDB_STR("ストリーム受信スレッドが応答しないため強制終了します。"));
-			Terminate();
-		} else {
-			Stop();
+			// 強制終了 (TerminateThread) すると、ドライバや下流フィルタのロックを握ったまま
+			// スレッドが殺され、この後の CloseTuner() / Release() やフィルタ操作でデッドロックする
+			// おそれがあるため、警告だけ出して終了を待つ
+			Log(Logger::LogType::Warning, LIBISDB_STR("ストリーム受信スレッドが応答しません。終了を待っています..."));
 		}
+		Stop();
 	}
 
 	m_RequestQueue.clear();
@@ -862,7 +862,18 @@ bool BonDriverSourceFilter::WaitAllRequests(const std::chrono::milliseconds &Tim
 {
 	BlockLock Lock(m_RequestLock);
 
-	return m_RequestProcessed.WaitFor(m_RequestLock, Timeout, [this]() -> bool { return m_RequestQueue.empty(); });
+	if (m_RequestProcessed.WaitFor(m_RequestLock, Timeout, [this]() -> bool { return m_RequestQueue.empty(); }))
+		return true;
+
+	// 呼び出し元には失敗を返すので、まだ処理が始まっていない要求は取り消す
+	// (残しておくと、後から実際にチャンネルが変わってしまう)。
+	// 処理中の要求 (先頭) がある場合は取り消せないため、その後の要求もそのまま処理させる
+	if (!m_RequestQueue.empty() && !m_RequestQueue.front().IsProcessing) {
+		LIBISDB_TRACE(LIBISDB_STR("Cancel {} pending request(s)\n"), m_RequestQueue.size());
+		m_RequestQueue.clear();
+	}
+
+	return false;
 }
 
 
