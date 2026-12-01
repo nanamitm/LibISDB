@@ -388,6 +388,87 @@ TEST_CASE("BitstreamReader bounds", "[base][bitstream]")
 }
 
 
+#include "../LibISDB/Base/StreamBufferDataStreamer.hpp"
+#include "../LibISDB/Base/StreamBuffer.hpp"
+#include <atomic>
+#include <chrono>
+#include <memory>
+#include <thread>
+
+namespace
+{
+
+// Output is written by the streaming thread outside the input lock; this
+// one takes a while, so the test can act while a write is in progress
+class SlowStreamBufferStreamer
+	: public LibISDB::StreamBufferDataStreamer
+{
+public:
+	std::atomic<bool> Entered{false};
+	std::atomic<bool> Done{false};
+	std::chrono::milliseconds Delay{300};
+
+protected:
+	size_t OutputData(const std::uint8_t *pData, size_t DataSize) override
+	{
+		Entered = true;
+		std::this_thread::sleep_for(Delay);
+		const size_t Result = StreamBufferDataStreamer::OutputData(pData, DataSize);
+		Done = true;
+		return Result;
+	}
+
+	bool IsOutputValid() const override { return true; }
+};
+
+bool StartSlowWrite(SlowStreamBufferStreamer &Streamer)
+{
+	auto Output = std::make_shared<LibISDB::StreamBuffer>();
+	if (!Output->Create(188 * 4, 1, 4)
+			|| !Streamer.CreateInputBuffer(188 * 4, 1, 4)
+			|| !Streamer.SetOutputBuffer(Output)
+			|| !Streamer.AllocateOutputCacheBuffer(188)
+			|| !Streamer.Start())
+		return false;
+
+	const std::vector<std::uint8_t> Data(188, 0x47);
+	if (!Streamer.InputData(Data.data(), Data.size()))
+		return false;
+
+	for (int i = 0; (i < 500) && !Streamer.Entered; i++)
+		std::this_thread::sleep_for(std::chrono::milliseconds(10));
+	return Streamer.Entered;
+}
+
+}
+
+TEST_CASE("DataStreamer output target changes wait for an in-progress write", "[base][streamer]")
+{
+	SlowStreamBufferStreamer Streamer;
+	REQUIRE(StartSlowWrite(Streamer));
+
+	// Used to take only the input lock, so the buffer was freed under the
+	// streaming thread while it was still writing to it
+	Streamer.FreeOutputBuffer();
+	CHECK(Streamer.Done);
+	CHECK_FALSE(Streamer.HasOutputBuffer());
+
+	Streamer.Stop();
+}
+
+TEST_CASE("DataStreamer Stop waits for a slow output instead of killing the thread", "[base][streamer]")
+{
+	SlowStreamBufferStreamer Streamer;
+	REQUIRE(StartSlowWrite(Streamer));
+
+	// The timeout expires while OutputData() is still running. The thread used
+	// to be killed with TerminateThread at this point on Windows
+	Streamer.Stop(std::chrono::milliseconds(50));
+	CHECK(Streamer.Done);
+	CHECK_FALSE(Streamer.IsStarted());
+}
+
+
 #include "../LibISDB/MediaParsers/H264Parser.hpp"
 
 TEST_CASE("H264 SPS rejects truncated Exp-Golomb fields", "[media][h264]")
