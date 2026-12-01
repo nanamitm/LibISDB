@@ -53,7 +53,9 @@ namespace LibISDB
 #define LIBISDB_ARIB_STR(s) LIBISDB_CAT_SYMBOL(L, s)
 #else
 		typedef char InternalChar;
-#define LIBISDB_ARIB_STR(s) LIBISDB_CAT_SYMBOL(u8, s)
+// C++20 では u8"" が char8_t になり char の文字列に入らないため、通常の文字列リテラルを使う
+// (GCC / Clang の実行文字セットは既定で UTF-8)
+#define LIBISDB_ARIB_STR(s) s
 #endif
 		typedef std::basic_string<InternalChar> InternalString;
 

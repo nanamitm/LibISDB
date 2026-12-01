@@ -103,9 +103,9 @@ namespace LibISDB
 	{
 	public:
 		struct DeferLockT {};
-		static constexpr DeferLockT DeferLock;
+		static constexpr DeferLockT DeferLock{};
 		struct AdoptLockT {};
-		static constexpr AdoptLockT AdoptLock;
+		static constexpr AdoptLockT AdoptLock{};
 
 		LockGuard(TLock &Lock)
 			: m_Lock(Lock)
