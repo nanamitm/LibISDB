@@ -556,6 +556,47 @@ TEST_CASE("H265 SPS bounds the short-term RPS loops", "[media][h265]")
 }
 
 
+TEST_CASE("Parsing the header leaves the access unit data unchanged", "[media][h264][h265]")
+{
+	// H264ParserFilter passes the access unit on to the decoder after parsing it,
+	// so emulation prevention bytes (00 00 03) must not be removed in place.
+
+	SECTION("H.264") {
+		const std::vector<std::uint8_t> Data = {
+			0x00, 0x00, 0x01, 0x06, 0x05, 0x00, 0x00, 0x03, 0x01, 0x80,             // SEI with 00 00 03
+			0x00, 0x00, 0x01, 0x67, 0x42, 0x00, 0x1E, 0xDA, 0x05, 0x07, 0xE4,       // SPS 320x240
+			0x00, 0x00, 0x01, 0x09, 0xF0};                                          // AUD
+		LibISDB::H264AccessUnit AccessUnit;
+		AccessUnit.SetData(Data.data(), Data.size());
+		REQUIRE(AccessUnit.ParseHeader());
+		CHECK(AccessUnit.GetHorizontalSize() == 320);
+		CHECK(std::equal(Data.begin(), Data.end(), AccessUnit.GetData()));
+	}
+	SECTION("H.265") {
+		H265SPSWriter Writer;
+		Writer.WriteHeader();
+		Writer.UE(1);      // num_negative_pics
+		Writer.UE(0);      // num_positive_pics
+		Writer.UE(0);      // delta_poc_s0_minus1
+		Writer.Bits(1, 1); // used_by_curr_pic_s0_flag
+		Writer.Bits(0, 4); // long_term, temporal_mvp, strong_intra_smoothing, vui flags
+		const auto SPS = Writer.MakeAccessUnit(); // the 44 reserved zero bits get 00 00 03
+
+		std::vector<std::uint8_t> Data = {
+			0x00, 0x00, 0x01, 0x4E, 0x01, 0x05, 0x00, 0x00, 0x03, 0x01, 0x80}; // prefix SEI with 00 00 03
+		Data.insert(Data.end(), SPS.begin(), SPS.end());
+		const std::uint8_t EmulationPrevention[] = {0x00, 0x00, 0x03};
+		REQUIRE(std::search(SPS.begin(), SPS.end(), std::begin(EmulationPrevention), std::end(EmulationPrevention)) != SPS.end());
+
+		LibISDB::H265AccessUnit AccessUnit;
+		AccessUnit.SetData(Data.data(), Data.size());
+		REQUIRE(AccessUnit.ParseHeader());
+		CHECK(AccessUnit.GetHorizontalSize() == 1920);
+		CHECK(std::equal(Data.begin(), Data.end(), AccessUnit.GetData()));
+	}
+}
+
+
 #include "../LibISDB/TS/CaptionParser.hpp"
 
 namespace
