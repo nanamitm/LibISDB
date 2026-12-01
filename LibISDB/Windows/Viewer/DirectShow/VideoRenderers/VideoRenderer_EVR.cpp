@@ -262,6 +262,10 @@ bool VideoRenderer_EVR::SetVideoPosition(
 {
 	bool Result = false;
 
+	// 正規化した転送元矩形の計算で 0 除算になる
+	if ((SourceWidth <= 0) || (SourceHeight <= 0))
+		return false;
+
 	if (m_Renderer) {
 		IMFVideoDisplayControl *pDisplayControl = GetVideoDisplayControl();
 
