@@ -43,14 +43,15 @@ TSSourceFilter::TSSourceFilter(LPUNKNOWN pUnk, HRESULT *phr)
 {
 	LIBISDB_TRACE(LIBISDB_STR("TSSourceFilter::TSSourceFilter {}\n"), static_cast<void *>(this));
 
+	// ピンの生成でエラーが設定された場合に上書きしないよう、先に S_OK にしておく
+	*phr = S_OK;
+
 	// ピンのインスタンス生成
 	m_pSrcPin = new TSSourcePin(phr, this, L"TS");
 	// 音声専用ピン。メインピン側のキューには音声を重複して積まない。
 	m_pSrcPin->SetExcludeAudio(true);
 	m_pAudioSrcPin = new TSSourcePin(phr, this, L"Audio");
 	m_pAudioSrcPin->SetExcludeVideo(true);
-
-	*phr = S_OK;
 }
 
 
