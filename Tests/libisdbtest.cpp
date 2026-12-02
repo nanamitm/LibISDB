@@ -1148,6 +1148,660 @@ TEST_CASE("TSSourceStream remaps the audio PID without changing the input packet
 	}
 }
 
+#include "../LibISDB/Windows/Viewer/DirectShow/SourceFilter/TSSourceFilter.hpp"
+#include "../LibISDB/Windows/Viewer/DirectShow/SourceFilter/TSSourcePin.hpp"
+#include "../LibISDB/Windows/Utilities/COMUtilities.hpp"
+#include <mutex>
+
+namespace
+{
+
+constexpr std::uint16_t SourceVideoPID = 0x0100;
+constexpr std::uint16_t SourceAudioPID = 0x0110;
+constexpr std::uint16_t SourcePMTPID   = 0x01F0;
+constexpr std::uint16_t SourcePCRPID   = 0x01FF;
+
+// 末尾 4 バイトに通し番号を入れた TS パケット。PTS >= 0 なら PES ヘッダを付ける
+LibISDB::TSPacket MakeSourcePacket(std::uint16_t PID, std::uint32_t Serial, long long PTS = -1)
+{
+	std::uint8_t Raw[188];
+	std::fill(std::begin(Raw), std::end(Raw), 0xFF_u8);
+	Raw[0] = 0x47;
+	Raw[1] = static_cast<std::uint8_t>((PTS >= 0 ? 0x40 : 0x00) | ((PID >> 8) & 0x1F));
+	Raw[2] = static_cast<std::uint8_t>(PID & 0xFF);
+	Raw[3] = 0x10;
+	if (PTS >= 0) {
+		const std::uint8_t PES[] = {
+			0x00, 0x00, 0x01, 0xC0, 0x00, 0x00, 0x80, 0x80, 0x05,
+			static_cast<std::uint8_t>(0x21 | ((PTS >> 29) & 0x0E)),
+			static_cast<std::uint8_t>((PTS >> 22) & 0xFF),
+			static_cast<std::uint8_t>(0x01 | ((PTS >> 14) & 0xFE)),
+			static_cast<std::uint8_t>((PTS >> 7) & 0xFF),
+			static_cast<std::uint8_t>(0x01 | ((PTS << 1) & 0xFE)),
+		};
+		std::copy(std::begin(PES), std::end(PES), Raw + 4);
+	}
+	Raw[184] = static_cast<std::uint8_t>(Serial >> 24);
+	Raw[185] = static_cast<std::uint8_t>(Serial >> 16);
+	Raw[186] = static_cast<std::uint8_t>(Serial >> 8);
+	Raw[187] = static_cast<std::uint8_t>(Serial);
+
+	LibISDB::TSPacket Packet;
+	Packet.SetData(Raw, sizeof(Raw));
+	Packet.ParsePacket();
+	return Packet;
+}
+
+std::uint32_t GetSerial(const std::uint8_t *pPacket)
+{
+	return (static_cast<std::uint32_t>(pPacket[184]) << 24) | (static_cast<std::uint32_t>(pPacket[185]) << 16)
+		| (static_cast<std::uint32_t>(pPacket[186]) << 8) | pPacket[187];
+}
+
+void InputSourcePacket(LibISDB::DirectShow::TSSourceStream &Stream, std::uint16_t PID, std::uint32_t Serial, long long PTS = -1)
+{
+	LibISDB::TSPacket Packet = MakeSourcePacket(PID, Serial, PTS);
+	REQUIRE(Stream.InputData(&Packet));
+}
+
+// キューに積まれたパケットの通し番号を順に取り出す
+std::vector<std::uint32_t> ReadSerials(LibISDB::DirectShow::TSSourceStream &Stream)
+{
+	std::vector<std::uint32_t> Serials;
+	std::vector<std::uint8_t> Buffer(188 * 64);
+	for (;;) {
+		const size_t Count = Stream.GetData(Buffer.data(), 64);
+		if (Count == 0)
+			break;
+		for (size_t i = 0; i < Count; i++)
+			Serials.push_back(GetSerial(&Buffer[i * 188]));
+	}
+	return Serials;
+}
+
+}	// namespace
+
+TEST_CASE("TSSourceStream main pin leaves the audio PID to the audio pin", "[windows][sourcestream]")
+{
+	constexpr std::uint16_t OldAudioPID = 0x0111;
+
+	LibISDB::DirectShow::TSSourceStream Stream;
+
+	const auto Input = [&] {
+		InputSourcePacket(Stream, SourceVideoPID, 1);
+		InputSourcePacket(Stream, SourceAudioPID, 2);
+		InputSourcePacket(Stream, LibISDB::PID_PAT, 3);
+		InputSourcePacket(Stream, LibISDB::PID_HEIT, 4);
+		InputSourcePacket(Stream, SourcePMTPID, 5);
+		// 付け替え元の旧音声 PID は新トラックと重複するので積まない
+		InputSourcePacket(Stream, OldAudioPID, 6);
+		InputSourcePacket(Stream, SourceVideoPID, 7);
+	};
+
+	SECTION("Audio excluded (as TSSourceFilter sets up the main pin)") {
+		Stream.SetExcludeAudio(true);
+		REQUIRE(Stream.Initialize());
+		Stream.SetVideoPID(SourceVideoPID);
+		Stream.MapAudioPID(SourceAudioPID, OldAudioPID);
+		Input();
+		CHECK(ReadSerials(Stream) == std::vector<std::uint32_t>{1, 3, 4, 5, 7});
+	}
+	SECTION("Audio not excluded") {
+		REQUIRE(Stream.Initialize());
+		Stream.SetVideoPID(SourceVideoPID);
+		Stream.MapAudioPID(SourceAudioPID, OldAudioPID);
+		Input();
+		CHECK(ReadSerials(Stream) == std::vector<std::uint32_t>{1, 2, 3, 4, 5, 7});
+	}
+}
+
+TEST_CASE("TSSourceStream audio-only pin passes only PAT, PMT, PCR and audio", "[windows][sourcestream]")
+{
+	LibISDB::DirectShow::TSSourceStream Stream;
+	Stream.SetExcludeVideo(true);
+	REQUIRE(Stream.Initialize());
+	Stream.SetVideoPID(SourceVideoPID);
+	Stream.SetAudioPID(SourceAudioPID);
+	Stream.SetPMTPID(SourcePMTPID);
+	Stream.SetPCRPID(SourcePCRPID);
+
+	InputSourcePacket(Stream, SourceVideoPID, 1);
+	InputSourcePacket(Stream, LibISDB::PID_PAT, 2);
+	InputSourcePacket(Stream, SourcePMTPID, 3);
+	InputSourcePacket(Stream, SourcePCRPID, 4);
+	InputSourcePacket(Stream, SourceAudioPID, 5);
+	InputSourcePacket(Stream, LibISDB::PID_HEIT, 6);
+	InputSourcePacket(Stream, 0x0130, 7);	// 字幕など
+	InputSourcePacket(Stream, LibISDB::PID_NIT, 8);
+	InputSourcePacket(Stream, SourceAudioPID, 9);
+
+	CHECK(ReadSerials(Stream) == std::vector<std::uint32_t>{2, 3, 4, 5, 9});
+
+	SECTION("SetAudioPID cancels a previous PID mapping") {
+		constexpr std::uint16_t NewAudioPID = 0x0111;
+		Stream.MapAudioPID(NewAudioPID, SourceAudioPID);
+		Stream.SetAudioPID(NewAudioPID);
+		InputSourcePacket(Stream, NewAudioPID, 10);
+		InputSourcePacket(Stream, SourceAudioPID, 11);
+
+		std::uint8_t Out[188];
+		REQUIRE(Stream.GetData(Out, 1) == 1);
+		CHECK(GetSerial(Out) == 10);
+		CHECK(((Out[1] & 0x1F) << 8 | Out[2]) == NewAudioPID);
+		CHECK(Stream.GetData(Out, 1) == 0);
+	}
+}
+
+TEST_CASE("TSSourceStream PTS duration for the initial buffering", "[windows][sourcestream]")
+{
+	LibISDB::DirectShow::TSSourceStream Stream;
+
+	// 3 つ目の PTS から加算が始まる
+	const auto InputPTSRun = [&](std::uint16_t PID, std::uint32_t FirstSerial) {
+		for (std::uint32_t i = 0; i < 4; i++)
+			InputSourcePacket(Stream, PID, FirstSerial + i, 900000 + i * 3000);
+	};
+
+	SECTION("Audio-only pin counts the audio PTS") {
+		Stream.SetExcludeVideo(true);
+		REQUIRE(Stream.Initialize());
+		Stream.SetVideoPID(SourceVideoPID);
+		Stream.SetAudioPID(SourceAudioPID);
+
+		InputPTSRun(SourceVideoPID, 1);
+		CHECK(Stream.GetPTSDuration() == 0);
+		InputPTSRun(SourceAudioPID, 11);
+		const long long Duration = Stream.GetPTSDuration();
+		CHECK(Duration > 0);
+
+		// PTS が戻っても減らない
+		InputSourcePacket(Stream, SourceAudioPID, 20, 0);
+		CHECK(Stream.GetPTSDuration() == Duration);
+
+		Stream.Reset();
+		CHECK(Stream.GetPTSDuration() == 0);
+	}
+	SECTION("Video-only main pin counts the video PTS") {
+		Stream.SetExcludeAudio(true);
+		REQUIRE(Stream.Initialize());
+		Stream.SetVideoPID(SourceVideoPID);
+		Stream.SetAudioPID(SourceAudioPID);
+
+		InputPTSRun(SourceAudioPID, 1);
+		CHECK(Stream.GetPTSDuration() == 0);
+		InputPTSRun(SourceVideoPID, 11);
+		CHECK(Stream.GetPTSDuration() > 0);
+	}
+	SECTION("Combined pin counts only the audio PTS") {
+		REQUIRE(Stream.Initialize());
+		Stream.SetVideoPID(SourceVideoPID);
+		Stream.SetAudioPID(SourceAudioPID);
+
+		InputPTSRun(SourceVideoPID, 1);
+		CHECK(Stream.GetPTSDuration() == 0);
+		InputPTSRun(SourceAudioPID, 11);
+		CHECK(Stream.GetPTSDuration() > 0);
+	}
+}
+
+TEST_CASE("TSSourceStream queue size and overflow", "[windows][sourcestream]")
+{
+	constexpr std::uint16_t OtherPID = 0x0200;
+
+	LibISDB::DirectShow::TSSourceStream Stream;
+	REQUIRE(Stream.Initialize());
+	CHECK_FALSE(Stream.SetQueueSize(0));
+	CHECK_FALSE(Stream.SetPoolSize(0));
+	REQUIRE(Stream.SetQueueSize(1024));
+	CHECK(Stream.GetQueueSize() == 1024);
+
+	std::uint8_t Out[188];
+	CHECK(Stream.GetData(nullptr, 1) == 0);
+	CHECK(Stream.GetData(Out, 0) == 0);
+	CHECK(Stream.GetData(Out, 1) == 0);
+	CHECK_FALSE(Stream.IsDataAvailable());
+	CHECK(Stream.GetFillPercentage() == 0);
+
+	for (std::uint32_t i = 0; i < 512; i++)
+		InputSourcePacket(Stream, OtherPID, i);
+	CHECK(Stream.IsDataAvailable());
+	CHECK(Stream.GetFillPercentage() == 50);
+	CHECK_FALSE(Stream.IsBufferFull());
+
+	for (std::uint32_t i = 512; i < 1024; i++)
+		InputSourcePacket(Stream, OtherPID, i);
+	CHECK(Stream.GetFillPercentage() == 100);
+	CHECK(Stream.IsBufferFull());
+	CHECK(Stream.IsBufferActuallyFull());
+
+	// あふれたら古い方の半分を捨てて新しいパケットを積む
+	InputSourcePacket(Stream, OtherPID, 1024);
+	const std::vector<std::uint32_t> Serials = ReadSerials(Stream);
+	REQUIRE(Serials.size() == 513);
+	for (std::uint32_t i = 0; i < Serials.size(); i++)
+		CHECK(Serials[i] == 512 + i);
+	CHECK_FALSE(Stream.IsDataAvailable());
+
+	InputSourcePacket(Stream, OtherPID, 2000);
+	Stream.Reset();
+	CHECK_FALSE(Stream.IsDataAvailable());
+	CHECK(Stream.GetFillPercentage() == 0);
+}
+
+TEST_CASE("TSSourceStream sync holds audio until the video catches up", "[windows][sourcestream][sync]")
+{
+	LibISDB::DirectShow::TSSourceStream Stream;
+
+	SECTION("Sync enabled") {
+		REQUIRE(Stream.EnableSync(true));
+		CHECK(Stream.IsSyncEnabled());
+		CHECK_FALSE(Stream.IsSyncFor1Seg());
+		REQUIRE(Stream.Initialize());
+		Stream.SetVideoPID(SourceVideoPID);
+		Stream.SetAudioPID(SourceAudioPID);
+
+		InputSourcePacket(Stream, SourceAudioPID, 1, 90000);	// 映像 PTS が無いうちはそのまま出す
+		InputSourcePacket(Stream, SourceVideoPID, 2, 900000);
+		InputSourcePacket(Stream, SourceAudioPID, 3, 900000);	// 映像が 0.2 秒先へ進むまで待つ
+		InputSourcePacket(Stream, SourceAudioPID, 4);	// PES の続き
+		InputSourcePacket(Stream, LibISDB::PID_PAT, 5);	// 映像・音声以外は待たない
+		CHECK(ReadSerials(Stream) == std::vector<std::uint32_t>{1, 2, 5});
+
+		InputSourcePacket(Stream, SourceVideoPID, 6, 900000 + 18000);
+		CHECK(ReadSerials(Stream) == std::vector<std::uint32_t>{6, 3, 4});
+
+		// 映像 PTS が 5 秒以上飛んだら、待たせていた音声を吐き出して同期をやり直す
+		InputSourcePacket(Stream, SourceAudioPID, 7, 936000);
+		InputSourcePacket(Stream, SourceVideoPID, 8, 918000 + 900000);
+		CHECK(ReadSerials(Stream) == std::vector<std::uint32_t>{7, 8});
+		InputSourcePacket(Stream, SourceAudioPID, 9, 1818000);
+		CHECK(ReadSerials(Stream) == std::vector<std::uint32_t>{9});
+	}
+	SECTION("Sync disabled keeps the input order") {
+		REQUIRE(Stream.Initialize());
+		Stream.SetVideoPID(SourceVideoPID);
+		Stream.SetAudioPID(SourceAudioPID);
+
+		InputSourcePacket(Stream, SourceAudioPID, 1, 90000);
+		InputSourcePacket(Stream, SourceVideoPID, 2, 900000);
+		InputSourcePacket(Stream, SourceAudioPID, 3, 900000);
+		InputSourcePacket(Stream, SourceVideoPID, 4, 918000);
+		CHECK(ReadSerials(Stream) == std::vector<std::uint32_t>{1, 2, 3, 4});
+	}
+}
+
+TEST_CASE("TSSourceStream 1seg sync holds video until the audio catches up", "[windows][sourcestream][sync]")
+{
+	LibISDB::DirectShow::TSSourceStream Stream;
+	REQUIRE(Stream.EnableSync(true, true));
+	CHECK(Stream.IsSyncFor1Seg());
+	REQUIRE(Stream.Initialize());
+	Stream.SetVideoPID(SourceVideoPID);
+	Stream.SetAudioPID(SourceAudioPID);
+
+	InputSourcePacket(Stream, SourceAudioPID, 1, 900000);
+	InputSourcePacket(Stream, SourceVideoPID, 2, 1100000);	// 音声より 1 秒以上先なので待つ
+	InputSourcePacket(Stream, LibISDB::PID_PAT, 3);
+	CHECK(ReadSerials(Stream) == std::vector<std::uint32_t>{1, 3});
+
+	InputSourcePacket(Stream, SourceAudioPID, 4, 1020000);
+	CHECK(ReadSerials(Stream) == std::vector<std::uint32_t>{4, 2});
+}
+
+namespace
+{
+
+struct SourceFilterHolder
+{
+	LibISDB::COMPointer<IBaseFilter> Filter;
+	LibISDB::DirectShow::TSSourceFilter *pSource = nullptr;
+
+	SourceFilterHolder()
+	{
+		HRESULT hr = E_FAIL;
+		IBaseFilter *pFilter = LibISDB::DirectShow::TSSourceFilter::CreateInstance(nullptr, &hr);
+		REQUIRE(SUCCEEDED(hr));
+		REQUIRE(pFilter != nullptr);
+		Filter.Attach(pFilter);
+		pSource = static_cast<LibISDB::DirectShow::TSSourceFilter *>(pFilter);
+	}
+
+	bool Input(std::uint16_t PID, std::uint32_t Serial)
+	{
+		LibISDB::TSPacket Packet = MakeSourcePacket(PID, Serial);
+		return pSource->InputMedia(&Packet);
+	}
+};
+
+}	// namespace
+
+TEST_CASE("TSSourceFilter pins and filter states", "[windows][sourcefilter]")
+{
+	const HRESULT hrCOM = ::CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+	REQUIRE(SUCCEEDED(hrCOM));
+
+	{
+		SourceFilterHolder Holder;
+		LibISDB::DirectShow::TSSourceFilter *pSource = Holder.pSource;
+
+		REQUIRE(pSource->GetPinCount() == 2);
+		CHECK(pSource->GetPin(2) == nullptr);
+		CHECK(pSource->GetPin(-1) == nullptr);
+		REQUIRE(static_cast<CBasePin *>(pSource->GetAudioPin()) == pSource->GetPin(1));
+
+		const wchar_t *PinNames[] = {L"TS", L"Audio"};
+		for (int i = 0; i < 2; i++) {
+			CBasePin *pPin = pSource->GetPin(i);
+			REQUIRE(pPin != nullptr);
+			PIN_INFO Info;
+			REQUIRE(SUCCEEDED(pPin->QueryPinInfo(&Info)));
+			CHECK(Info.dir == PINDIR_OUTPUT);
+			CHECK(std::wcscmp(Info.achName, PinNames[i]) == 0);
+			if (Info.pFilter != nullptr)
+				Info.pFilter->Release();
+
+			CMediaType mt;
+			REQUIRE(pPin->GetMediaType(0, &mt) == S_OK);
+			CHECK(*mt.Type() == MEDIATYPE_Stream);
+			CHECK(*mt.Subtype() == MEDIASUBTYPE_MPEG2_TRANSPORT);
+			CHECK(mt.GetSampleSize() == 188);
+			CHECK(pPin->GetMediaType(1, &mt) == VFW_S_NO_MORE_ITEMS);
+			CHECK(pPin->GetMediaType(-1, &mt) == E_INVALIDARG);
+
+			CMediaType Accept;
+			pPin->GetMediaType(0, &Accept);
+			CHECK(pPin->QueryAccept(&Accept) == S_OK);
+			CMediaType Reject;
+			Reject.InitMediaType();
+			Reject.SetType(&MEDIATYPE_Video);
+			CHECK(pPin->QueryAccept(&Reject) == S_FALSE);
+		}
+
+		CHECK_FALSE(pSource->SetInitialPoolPercentage(-1));
+		CHECK_FALSE(pSource->SetInitialPoolPercentage(101));
+		CHECK(pSource->SetInitialPoolPercentage(100));
+		CHECK(pSource->SetInitialPoolPercentage(0));
+		CHECK(pSource->SetBufferSize(0));
+
+		// PTS 同期は映像ピンのみ
+		CHECK_FALSE(pSource->IsSyncEnabled());
+		CHECK(pSource->EnableSync(true));
+		CHECK(pSource->IsSyncEnabled());
+		CHECK(pSource->EnableSync(false));
+
+		pSource->SetVideoPID(SourceVideoPID);
+		pSource->SetAudioPID(SourceAudioPID);
+
+		FILTER_STATE State;
+		CHECK(pSource->GetState(0, &State) == S_OK);
+		CHECK(State == State_Stopped);
+		CHECK_FALSE(Holder.Input(SourceVideoPID, 1));
+
+		// 一時停止中は、出力する設定でなければ受け付けない
+		REQUIRE(SUCCEEDED(pSource->Pause()));
+		CHECK(pSource->GetState(0, &State) == VFW_S_CANT_CUE);
+		CHECK(State == State_Paused);
+		CHECK_FALSE(Holder.Input(SourceVideoPID, 2));
+
+		pSource->SetOutputWhenPaused(true);
+		CHECK(pSource->GetState(0, &State) == S_OK);
+		CHECK(pSource->GetBufferFillPercentage() == 0);
+
+		// 音声は音声専用ピンへ行き、メインピンのキューには積まれない
+		// (未接続のピンのキューは 1024 パケット)
+		for (std::uint32_t i = 0; i < 512; i++)
+			CHECK(Holder.Input(SourceAudioPID, i));
+		CHECK(pSource->GetBufferFillPercentage() == 0);
+		for (std::uint32_t i = 0; i < 512; i++)
+			CHECK(Holder.Input(SourceVideoPID, i));
+		CHECK(pSource->GetBufferFillPercentage() == 50);
+
+		pSource->Reset();
+		CHECK(pSource->GetBufferFillPercentage() == 0);
+
+		REQUIRE(SUCCEEDED(pSource->Run(0)));
+		CHECK(pSource->GetState(0, &State) == S_OK);
+		CHECK(State == State_Running);
+		CHECK(Holder.Input(SourceVideoPID, 1000));
+
+		REQUIRE(SUCCEEDED(pSource->Stop()));
+		CHECK_FALSE(Holder.Input(SourceVideoPID, 1001));
+	}
+
+	::CoUninitialize();
+}
+
+TEST_CASE("TSSourceFilter input wait times out while the queue stays full", "[windows][sourcefilter]")
+{
+	const HRESULT hrCOM = ::CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+	REQUIRE(SUCCEEDED(hrCOM));
+
+	{
+		SourceFilterHolder Holder;
+		LibISDB::DirectShow::TSSourceFilter *pSource = Holder.pSource;
+
+		REQUIRE(pSource->SetBufferSize(1024));
+		REQUIRE(pSource->SetInputWait(100));
+		pSource->SetVideoPID(SourceVideoPID);
+		pSource->SetAudioPID(SourceAudioPID);
+		pSource->SetOutputWhenPaused(true);
+		REQUIRE(SUCCEEDED(pSource->Pause()));
+
+		// ピンが未接続で誰も読み出さないので、キューは空かない
+		for (std::uint32_t i = 0; i < 1024; i++)
+			REQUIRE(Holder.Input(SourceVideoPID, i));
+		CHECK(pSource->GetBufferFillPercentage() == 100);
+
+		const DWORD Begin = ::GetTickCount();
+		CHECK_FALSE(Holder.Input(SourceVideoPID, 1024));
+		CHECK(::GetTickCount() - Begin >= 90);
+
+		// 一度タイムアウトしたら、空くまでは待たずに失敗する
+		const DWORD Begin2 = ::GetTickCount();
+		CHECK_FALSE(Holder.Input(SourceVideoPID, 1025));
+		CHECK(::GetTickCount() - Begin2 < 50);
+
+		pSource->Reset();
+		CHECK(Holder.Input(SourceVideoPID, 1026));
+
+		REQUIRE(SUCCEEDED(pSource->Stop()));
+	}
+
+	::CoUninitialize();
+}
+
+namespace
+{
+
+// {6B3D7E1A-2F4C-4E8B-9A51-3C0D2E7F9B14}
+constexpr GUID CLSID_TestTSSink = {0x6b3d7e1a, 0x2f4c, 0x4e8b, {0x9a, 0x51, 0x3c, 0x0d, 0x2e, 0x7f, 0x9b, 0x14}};
+
+// 受け取った TS パケットの通し番号と、サンプルごとの Discontinuity を記録するレンダラ
+class TestTSSink : public CBaseRenderer
+{
+public:
+	struct SampleInfo {
+		size_t FirstPacket;
+		bool Discontinuity;
+	};
+
+	TestTSSink(HRESULT *phr)
+		: CBaseRenderer(CLSID_TestTSSink, TEXT("Test TS Sink"), nullptr, phr)
+	{
+	}
+
+	HRESULT CheckMediaType(const CMediaType *pmt) override
+	{
+		return (*pmt->Type() == MEDIATYPE_Stream && *pmt->Subtype() == MEDIASUBTYPE_MPEG2_TRANSPORT) ? S_OK : E_FAIL;
+	}
+
+	HRESULT DoRenderSample(IMediaSample *pSample) override
+	{
+		BYTE *pData = nullptr;
+		if (FAILED(pSample->GetPointer(&pData)))
+			return E_FAIL;
+		const long Length = pSample->GetActualDataLength();
+
+		std::lock_guard<std::mutex> Lock(m_Mutex);
+		if (Length % 188 != 0)
+			m_BadLength = true;
+		m_Samples.push_back({m_Serials.size(), pSample->IsDiscontinuity() == S_OK});
+		for (long Pos = 0; Pos + 188 <= Length; Pos += 188)
+			m_Serials.push_back(GetSerial(pData + Pos));
+		return S_OK;
+	}
+
+	size_t GetPacketCount()
+	{
+		std::lock_guard<std::mutex> Lock(m_Mutex);
+		return m_Serials.size();
+	}
+
+	bool WaitPackets(size_t Count, DWORD Timeout = 5000)
+	{
+		const DWORD Begin = ::GetTickCount();
+		while (GetPacketCount() < Count) {
+			if (::GetTickCount() - Begin >= Timeout)
+				return false;
+			::Sleep(5);
+		}
+		return true;
+	}
+
+	std::vector<std::uint32_t> GetSerials()
+	{
+		std::lock_guard<std::mutex> Lock(m_Mutex);
+		return m_Serials;
+	}
+
+	std::vector<SampleInfo> GetSamples()
+	{
+		std::lock_guard<std::mutex> Lock(m_Mutex);
+		return m_Samples;
+	}
+
+	bool HasBadLength()
+	{
+		std::lock_guard<std::mutex> Lock(m_Mutex);
+		return m_BadLength;
+	}
+
+private:
+	std::mutex m_Mutex;
+	std::vector<std::uint32_t> m_Serials;
+	std::vector<SampleInfo> m_Samples;
+	bool m_BadLength = false;
+};
+
+std::vector<std::uint32_t> SerialRange(std::uint32_t First, std::uint32_t Last)
+{
+	std::vector<std::uint32_t> Serials;
+	for (std::uint32_t i = First; i <= Last; i++)
+		Serials.push_back(i);
+	return Serials;
+}
+
+}	// namespace
+
+TEST_CASE("TSSourceFilter delivers queued packets to the connected pin", "[windows][sourcefilter][graph]")
+{
+	const HRESULT hrCOM = ::CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+	REQUIRE(SUCCEEDED(hrCOM));
+
+	{
+		SourceFilterHolder Holder;
+		LibISDB::DirectShow::TSSourceFilter *pSource = Holder.pSource;
+		pSource->SetVideoPID(SourceVideoPID);
+		pSource->SetAudioPID(SourceAudioPID);
+
+		HRESULT hr = S_OK;
+		TestTSSink *pSink = new TestTSSink(&hr);
+		pSink->AddRef();
+		LibISDB::COMPointer<IBaseFilter> Sink;
+		Sink.Attach(pSink);
+		REQUIRE(SUCCEEDED(hr));
+
+		LibISDB::COMPointer<IGraphBuilder> Graph;
+		REQUIRE(SUCCEEDED(::CoCreateInstance(
+			CLSID_FilterGraph, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(Graph.GetPP()))));
+		REQUIRE(SUCCEEDED(Graph->AddFilter(Holder.Filter.Get(), L"TS Source")));
+		REQUIRE(SUCCEEDED(Graph->AddFilter(Sink.Get(), L"Test TS Sink")));
+		// 音声専用ピンは未接続のまま (未接続のピンはストリーミングスレッドを起こさない)
+		REQUIRE(SUCCEEDED(Graph->ConnectDirect(pSource->GetPin(0), pSink->GetPin(0), nullptr)));
+
+		LibISDB::COMPointer<IMediaControl> Control;
+		REQUIRE(SUCCEEDED(Graph->QueryInterface(IID_PPV_ARGS(Control.GetPP()))));
+
+		SECTION("The first sample after starting is a discontinuity") {
+			REQUIRE(SUCCEEDED(Control->Run()));
+
+			for (std::uint32_t i = 1; i <= 10; i++) {
+				CHECK(Holder.Input(SourceVideoPID, i));
+				CHECK(Holder.Input(SourceAudioPID, 100 + i));	// 音声専用ピンへ
+			}
+			CHECK(Holder.Input(LibISDB::PID_PAT, 11));
+			REQUIRE(pSink->WaitPackets(11));
+			::Sleep(50);
+
+			CHECK(pSink->GetSerials() == SerialRange(1, 11));
+			const std::vector<TestTSSink::SampleInfo> Samples = pSink->GetSamples();
+			REQUIRE_FALSE(Samples.empty());
+			CHECK(Samples[0].Discontinuity);
+			for (size_t i = 1; i < Samples.size(); i++)
+				CHECK_FALSE(Samples[i].Discontinuity);
+		}
+
+		SECTION("Flush marks the next sample as a discontinuity") {
+			REQUIRE(SUCCEEDED(Control->Run()));
+
+			for (std::uint32_t i = 1; i <= 5; i++)
+				CHECK(Holder.Input(SourceVideoPID, i));
+			REQUIRE(pSink->WaitPackets(5));
+			::Sleep(50);
+
+			pSource->Flush();
+			for (std::uint32_t i = 6; i <= 10; i++)
+				CHECK(Holder.Input(SourceVideoPID, i));
+			REQUIRE(pSink->WaitPackets(10));
+			::Sleep(50);
+
+			CHECK(pSink->GetSerials() == SerialRange(1, 10));
+			bool Found = false;
+			for (const TestTSSink::SampleInfo &Sample : pSink->GetSamples()) {
+				INFO("sample starting at packet " << Sample.FirstPacket);
+				CHECK(Sample.Discontinuity == (Sample.FirstPacket == 0 || Sample.FirstPacket == 5));
+				if (Sample.FirstPacket == 5)
+					Found = true;
+			}
+			CHECK(Found);
+		}
+
+		SECTION("Initial buffering holds delivery until the queue fills up") {
+			// キューは 0x1000 パケットなので 50% は 2048 パケット
+			REQUIRE(pSource->SetInitialPoolPercentage(50));
+			REQUIRE(SUCCEEDED(Control->Run()));
+
+			std::uint32_t Serial = 1;
+			for (; Serial <= 2000; Serial++)
+				REQUIRE(Holder.Input(SourceVideoPID, Serial));
+			::Sleep(300);
+			CHECK(pSink->GetPacketCount() == 0);
+
+			for (; Serial <= 2100; Serial++)
+				REQUIRE(Holder.Input(SourceVideoPID, Serial));
+			REQUIRE(pSink->WaitPackets(2100));
+			CHECK(pSink->GetSerials() == SerialRange(1, 2100));
+		}
+
+		CHECK_FALSE(pSink->HasBadLength());
+		CHECK(SUCCEEDED(Control->Stop()));
+		Control.Release();
+		Graph.Release();
+	}
+
+	::CoUninitialize();
+}
+
 #endif
 
 
