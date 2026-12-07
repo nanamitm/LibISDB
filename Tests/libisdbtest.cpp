@@ -2397,6 +2397,134 @@ TEST_CASE("AnalyzerFilter notifies listeners without holding the filter lock", "
 }
 
 
+#include "../LibISDB/Filters/CaptionFilter.hpp"
+
+namespace
+{
+
+class TTMLCaptionProbe
+	: public LibISDB::CaptionFilter::Handler
+{
+public:
+	struct Document {
+		LibISDB::CaptionFilter::TTMLCaptionInfo Info;
+		std::string Data;
+	};
+
+	std::vector<Document> Documents;
+
+	void OnTTMLCaption(
+		LibISDB::CaptionFilter *pFilter, const LibISDB::CaptionFilter::TTMLCaptionInfo &Info,
+		const std::uint8_t *pData, std::size_t DataSize) override
+	{
+		Documents.push_back({Info, std::string(reinterpret_cast<const char *>(pData), DataSize)});
+	}
+};
+
+void FeedPacket(LibISDB::CaptionFilter &Filter, LibISDB::TSPacket &Packet)
+{
+	LibISDB::SingleDataStream<LibISDB::TSPacket> Stream(&Packet);
+	Filter.ReceiveData(&Stream);
+}
+
+// dantto4k の字幕セクション (table_id 0xC1) を作る
+std::vector<std::uint8_t> MakeTTMLCaptionSection(
+	std::uint16_t Sequence, std::uint8_t SectionNumber, std::uint8_t LastSectionNumber,
+	const std::vector<std::uint8_t> &Part)
+{
+	const std::size_t SectionLength = 5 + Part.size() + 4;
+	std::vector<std::uint8_t> Section = {
+		0xC1, static_cast<std::uint8_t>(0xF0 | (SectionLength >> 8)), static_cast<std::uint8_t>(SectionLength),
+		static_cast<std::uint8_t>(Sequence >> 8), static_cast<std::uint8_t>(Sequence),
+		static_cast<std::uint8_t>(0xC1 | ((Sequence & 0x1F) << 1)),
+		SectionNumber, LastSectionNumber};
+	Section.insert(Section.end(), Part.begin(), Part.end());
+	return Section;
+}
+
+}
+
+TEST_CASE("CaptionFilter receives TTML captions from the dantto4k D4KA stream", "[filter][caption][ttml]")
+{
+	LibISDB::CaptionFilter Filter;
+	TTMLCaptionProbe Probe;
+	Filter.SetCaptionHandler(&Probe);
+	REQUIRE(Filter.SetTargetStream(0x0101));
+
+	// PAT: program 0x0101 -> PMT PID 0x0100
+	LibISDB::TSPacket PAT = MakePSIPacket(0x0000, {
+		0x00, 0xB0, 13, 0x12, 0x34, 0xC1, 0x00, 0x00,
+		0x01, 0x01, 0xE1, 0x00});
+	// PMT: PCR PID 0x0111、stream_type 0x05 の ES (PID 0x0F00) に registration_descriptor 'D4KA'
+	LibISDB::TSPacket PMT = MakePSIPacket(0x0100, {
+		0x02, 0xB0, 24, 0x01, 0x01, 0xC1, 0x00, 0x00,
+		0xE1, 0x11, 0xF0, 0x00,
+		0x05, 0xEF, 0x00, 0xF0, 0x06, 0x05, 0x04, 'D', '4', 'K', 'A'});
+	FeedPacket(Filter, PAT);
+	FeedPacket(Filter, PMT);
+	CHECK(Filter.HasTTMLCaptionStream());
+
+	const std::string Document = R"(<tt xmlns="http://www.w3.org/ns/ttml"><body><div><p>A</p></div></body></tt>)";
+	std::vector<std::uint8_t> Body = {
+		0x00, 0x30,                   // component_tag
+		0x00,                         // data_type (TTML 文書)
+		0x02,                         // tmd
+		0x80,                         // pts_flag
+		0x01, 0x00, 0x01, 0x5F, 0x90, // pts (33ビット目が1)
+		0x00, 0x00, 0x00, static_cast<std::uint8_t>(Document.size()),
+		15,                           // extension_length
+		'j', 'p', 'n', 0x01,          // ISO_639_language_code, resolution
+		0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0};
+	Body.insert(Body.end(), Document.begin(), Document.end());
+
+	SECTION("A document split into two sections is passed on once complete") {
+		const std::vector<std::uint8_t> First(Body.begin(), Body.begin() + 40);
+		const std::vector<std::uint8_t> Second(Body.begin() + 40, Body.end());
+		LibISDB::TSPacket Packet1 = MakePSIPacket(0x0F00, MakeTTMLCaptionSection(1, 0, 1, First));
+		LibISDB::TSPacket Packet2 = MakePSIPacket(0x0F00, MakeTTMLCaptionSection(1, 1, 1, Second));
+
+		FeedPacket(Filter, Packet1);
+		CHECK(Probe.Documents.empty());
+		FeedPacket(Filter, Packet2);
+
+		REQUIRE(Probe.Documents.size() == 1);
+		const auto &Doc = Probe.Documents[0];
+		CHECK(Doc.Info.ComponentTag == 0x30);
+		CHECK(Doc.Info.DataType == 0);
+		CHECK(Doc.Info.TMD == 0x02);
+		CHECK(Doc.Info.PTSValid);
+		CHECK(Doc.Info.PTS == 0x10001'5F90_u64);
+		CHECK(Doc.Info.LanguageCode == LibISDB::LANGUAGE_CODE_JPN);
+		CHECK(Doc.Info.Resolution == 1);
+		CHECK(Doc.Data == Document);
+	}
+
+	SECTION("Sections of another table_id or a broken header are ignored") {
+		std::vector<std::uint8_t> Item = MakeTTMLCaptionSection(2, 0, 0, Body);
+		Item[0] = 0xC0;
+		LibISDB::TSPacket ItemPacket = MakePSIPacket(0x0F00, Item);
+		FeedPacket(Filter, ItemPacket);
+
+		std::vector<std::uint8_t> Broken = Body;
+		Broken[13]++; // data_size が合わない
+		LibISDB::TSPacket BrokenPacket = MakePSIPacket(0x0F00, MakeTTMLCaptionSection(3, 0, 0, Broken));
+		FeedPacket(Filter, BrokenPacket);
+
+		CHECK(Probe.Documents.empty());
+	}
+
+	SECTION("Captions of a service that is not selected are not passed on") {
+		REQUIRE(Filter.SetTargetStream(0x0102));
+		CHECK_FALSE(Filter.HasTTMLCaptionStream());
+		LibISDB::TSPacket Packet = MakePSIPacket(0x0F00, MakeTTMLCaptionSection(4, 0, 0, Body));
+		FeedPacket(Filter, Packet);
+		CHECK(Probe.Documents.empty());
+	}
+
+	Filter.SetCaptionHandler(nullptr);
+}
+
+
 
 namespace
 {

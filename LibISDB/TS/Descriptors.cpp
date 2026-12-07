@@ -36,6 +36,35 @@ namespace LibISDB
 {
 
 
+RegistrationDescriptor::RegistrationDescriptor() noexcept
+{
+	Reset();
+}
+
+
+void RegistrationDescriptor::Reset() noexcept
+{
+	DescriptorBase::Reset();
+
+	m_FormatIdentifier = 0;
+}
+
+
+bool RegistrationDescriptor::StoreContents(const uint8_t *pPayload)
+{
+	if (m_Tag != TAG)
+		return false;
+	if (m_Length < 4)
+		return false;
+
+	m_FormatIdentifier = Load32(&pPayload[0]);
+
+	return true;
+}
+
+
+
+
 CADescriptor::CADescriptor() noexcept
 {
 	Reset();
