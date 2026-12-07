@@ -153,6 +153,7 @@ std::unique_ptr<DescriptorBase> DescriptorBlock::ParseDescriptor(const uint8_t *
 DescriptorBase * DescriptorBlock::CreateDescriptorInstance(uint8_t Tag)
 {
 	switch (Tag) {
+	case RegistrationDescriptor::TAG              : return new RegistrationDescriptor;
 	case CADescriptor::TAG                        : return new CADescriptor;
 	case NetworkNameDescriptor::TAG               : return new NetworkNameDescriptor;
 	case ServiceListDescriptor::TAG               : return new ServiceListDescriptor;

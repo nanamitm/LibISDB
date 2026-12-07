@@ -38,6 +38,25 @@
 namespace LibISDB
 {
 
+	/** 登録記述子クラス */
+	class RegistrationDescriptor
+		: public DescriptorTemplate<RegistrationDescriptor, 0x05>
+	{
+	public:
+		RegistrationDescriptor() noexcept;
+
+	// DescriptorBase
+		void Reset() noexcept override;
+
+	// RegistrationDescriptor
+		uint32_t GetFormatIdentifier() const noexcept { return m_FormatIdentifier; }
+
+	protected:
+		bool StoreContents(const uint8_t *pPayload) override;
+
+		uint32_t m_FormatIdentifier; /**< format_identifier */
+	};
+
 	/** 限定受信方式記述子クラス */
 	class CADescriptor
 		: public DescriptorTemplate<CADescriptor, 0x09>

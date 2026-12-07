@@ -44,6 +44,17 @@ namespace LibISDB
 		, protected CaptionParser::CaptionHandler
 	{
 	public:
+		/** TTML 字幕の情報 (dantto4k が D4KA の ES に載せる table_id 0xC1) */
+		struct TTMLCaptionInfo {
+			uint8_t ComponentTag;  /**< 0x30-0x37 字幕、0x38-0x3F 文字スーパー */
+			uint8_t DataType;      /**< 0: ARIB-TTML 文書、それ以外はリソース */
+			uint8_t TMD;           /**< 追加字幕情報の TMD (下位4ビット) */
+			bool PTSValid;         /**< PTS が有効か */
+			uint64_t PTS;          /**< 文書の時刻0を提示する PTS */
+			uint32_t LanguageCode; /**< ISO 639 言語コード (不明な場合は0) */
+			uint8_t Resolution;    /**< 0: 1920x1080、1: 3840x2160 */
+		};
+
 		class Handler
 		{
 		public:
@@ -54,6 +65,9 @@ namespace LibISDB
 				CaptionFilter *pFilter, CaptionParser *pParser,
 				uint8_t Language, const CharType *pText,
 				const ARIBStringDecoder::FormatList *pFormatList) {}
+			virtual void OnTTMLCaption(
+				CaptionFilter *pFilter, const TTMLCaptionInfo &Info,
+				const uint8_t *pData, size_t DataSize) {}
 		};
 
 		typedef CaptionParser::DRCSMap DRCSMap;
@@ -82,6 +96,7 @@ namespace LibISDB
 		DRCSMap * GetDRCSMap() const { return m_pDRCSMap; }
 		int GetLanguageCount() const;
 		uint32_t GetLanguageCode(uint8_t LanguageTag) const;
+		bool HasTTMLCaptionStream() const;
 
 	protected:
 	// CaptionParser::CaptionHandler
@@ -94,6 +109,7 @@ namespace LibISDB
 		CaptionParser * GetCurrentCaptionParser() const;
 		void OnPATSection(const PSITableBase *pTable, const PSISection *pSection);
 		void OnPMTSection(const PSITableBase *pTable, const PSISection *pSection);
+		void OnTTMLCaptionData(const uint8_t *pData, size_t DataSize);
 
 		struct CaptionESInfo {
 			uint16_t PID;
@@ -104,6 +120,7 @@ namespace LibISDB
 			uint16_t ServiceID;
 			uint16_t PMTPID;
 			std::vector<CaptionESInfo> CaptionESList;
+			uint16_t TTMLESPID;
 		};
 
 		PIDMapManager m_PIDMapManager;
@@ -114,6 +131,7 @@ namespace LibISDB
 		uint16_t m_TargetServiceID;
 		uint8_t m_TargetComponentTag;
 		uint16_t m_TargetESPID;
+		uint16_t m_TargetTTMLESPID;
 		Handler *m_pCaptionHandler;
 		DRCSMap *m_pDRCSMap;
 	};
