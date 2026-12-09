@@ -1819,7 +1819,7 @@ bool SIParameterDescriptor::StoreContents(const uint8_t *pPayload)
 	m_TableList.clear();
 
 	for (size_t Pos = 3; Pos + 3 <= m_Length;) {
-		TableInfo Info;
+		TableInfo Info{};
 
 		Info.TableID = pPayload[Pos + 0];
 
