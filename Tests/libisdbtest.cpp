@@ -2396,6 +2396,137 @@ TEST_CASE("AnalyzerFilter notifies listeners without holding the filter lock", "
 	Analyzer.RemoveEventListener(&Listener);
 }
 
+TEST_CASE("AnalyzerFilter service queries and PMT updates", "[filter][analyzer]")
+{
+	LibISDB::AnalyzerFilter Analyzer;
+
+	SECTION("No 1seg service gives an invalid service ID") {
+		CHECK(Analyzer.GetFirst1SegServiceID() == LibISDB::SERVICE_ID_INVALID);
+	}
+
+	SECTION("A PMT update without CA descriptors clears the ECM list") {
+		LibISDB::TSPacket PAT = MakePSIPacket(0x0000, {
+			0x00, 0xB0, 13, 0x12, 0x34, 0xC1, 0x00, 0x00,
+			0x01, 0x01, 0xE1, 0x00});
+		// version 0: CA_descriptor (CA_system_id 0x0005, ECM PID 0x0030)
+		LibISDB::TSPacket PMT0 = MakePSIPacket(0x0100, {
+			0x02, 0xB0, 24, 0x01, 0x01, 0xC1, 0x00, 0x00,
+			0xE1, 0x11, 0xF0, 0x06,
+			0x09, 0x04, 0x00, 0x05, 0xE0, 0x30,
+			0x02, 0xE1, 0x11, 0xF0, 0x00});
+		// version 1: no CA_descriptor
+		LibISDB::TSPacket PMT1 = MakePSIPacket(0x0100, {
+			0x02, 0xB0, 18, 0x01, 0x01, 0xC3, 0x00, 0x00,
+			0xE1, 0x11, 0xF0, 0x00,
+			0x02, 0xE1, 0x11, 0xF0, 0x00});
+		PMT1.GetData()[3] = 0x11; // next continuity_counter
+		REQUIRE(PMT1.ParsePacket() == LibISDB::TSPacket::ParseResult::OK);
+
+		const auto Input = [&](LibISDB::TSPacket &Packet) {
+			LibISDB::SingleDataStream<LibISDB::TSPacket> Stream(&Packet);
+			Analyzer.ReceiveData(&Stream);
+		};
+
+		Input(PAT);
+		Input(PMT0);
+		LibISDB::AnalyzerFilter::ServiceInfo Info;
+		REQUIRE(Analyzer.GetServiceInfoByID(0x0101, &Info));
+		REQUIRE(Info.ECMList.size() == 1);
+		CHECK(Info.ECMList[0].CASystemID == 0x0005);
+		CHECK(Info.ECMList[0].PID == 0x0030);
+
+		Input(PMT1);
+		REQUIRE(Analyzer.GetServiceInfoByID(0x0101, &Info));
+		CHECK(Info.ECMList.empty());
+	}
+}
+
+
+#include "../LibISDB/Filters/EPGDatabaseFilter.hpp"
+
+namespace
+{
+
+class ListenerExposingEPGDatabaseFilter
+	: public LibISDB::EPGDatabaseFilter
+{
+public:
+	LibISDB::EPGDatabase::EventListener * GetListener() { return this; }
+};
+
+}
+
+TEST_CASE("EPGDatabaseFilter unregisters itself from the database on destruction", "[filter][epg]")
+{
+	LibISDB::EPGDatabase Database;
+	LibISDB::EPGDatabase::EventListener *pListener;
+
+	{
+		ListenerExposingEPGDatabaseFilter Filter;
+		Filter.SetEPGDatabase(&Database);
+		pListener = Filter.GetListener();
+	}
+
+	// Only the pointer value is compared; the filter itself is gone
+	CHECK_FALSE(Database.RemoveEventListener(pListener));
+}
+
+
+#include "../LibISDB/Engine/FilterGraph.hpp"
+
+TEST_CASE("FilterGraph::WalkGraph from a null filter visits nothing", "[engine][graph]")
+{
+	LibISDB::FilterGraph Graph;
+	int Count = 0;
+	Graph.WalkGraph(nullptr, [&](LibISDB::FilterBase *) { Count++; });
+	CHECK(Count == 0);
+}
+
+
+#include "../LibISDB/Filters/RecorderFilter.hpp"
+
+namespace
+{
+
+class NullStreamWriter
+	: public LibISDB::StreamWriter
+{
+public:
+	bool Open(const LibISDB::String &FileName, OpenFlag Flags) override { m_Open = true; return true; }
+	bool Reopen(const LibISDB::String &FileName, OpenFlag Flags) override { return true; }
+	void Close() override { m_Open = false; }
+	bool IsOpen() const override { return m_Open; }
+	size_t Write(const void *pBuffer, size_t Size) override { m_Size += Size; return Size; }
+	bool GetFileName(LibISDB::String *pFileName) const override { return false; }
+	SizeType GetWriteSize() const override { return m_Size; }
+	bool IsWriteSizeAvailable() const override { return true; }
+
+private:
+	bool m_Open = true;
+	SizeType m_Size = 0;
+};
+
+}
+
+TEST_CASE("RecorderFilter deletes a task", "[filter][recorder]")
+{
+	LibISDB::RecorderFilter Recorder;
+
+	// The task takes ownership of the writer
+	std::shared_ptr<LibISDB::RecorderFilter::RecordingTask> Task = Recorder.CreateTask(new NullStreamWriter);
+	REQUIRE(Task);
+	CHECK(Recorder.GetTaskCount() == 1);
+	CHECK(Recorder.IsTaskValid(Task));
+
+	std::shared_ptr<LibISDB::RecorderFilter::RecordingTask> Copy = Task;
+	CHECK(Recorder.DeleteTask(Task));
+	CHECK_FALSE(Task);
+	CHECK(Recorder.GetTaskCount() == 0);
+	CHECK_FALSE(Recorder.IsTaskValid(Copy));
+	CHECK_FALSE(Recorder.DeleteTask(Copy));
+}
+
+
 
 
 namespace
