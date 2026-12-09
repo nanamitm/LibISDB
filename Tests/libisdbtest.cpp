@@ -678,6 +678,101 @@ TEST_CASE("Parsing the header leaves the access unit data unchanged", "[media][h
 }
 
 
+#include "../LibISDB/MediaParsers/MPEG2VideoParser.hpp"
+
+TEST_CASE("MPEG-2 sequence header with an intra quantiser matrix", "[media][mpeg2]")
+{
+	std::vector<std::uint8_t> Data = {
+		0x00, 0x00, 0x01, 0xB3,
+		0x2D, 0x01, 0xE0, // 720x480
+		0x24,             // aspect_ratio_information 2, frame_rate_code 4
+		0x48, 0xD1,       // bit_rate_value 0x12345 (bits 17-2)
+		0x60,             // bit_rate_value (bits 1-0), marker_bit
+		0x03,             // load_intra_quantiser_matrix = 1, first matrix bit = 1
+	};
+	// intra_quantiser_matrix continues for 63 more bytes; the last bit of the
+	// 64th byte is load_non_intra_quantiser_matrix = 0
+	Data.insert(Data.end(), 63, 0x21);
+	Data.push_back(0x20);
+	REQUIRE(Data.size() == 12 + 64);
+
+	// sequence_extension with bit_rate_extension 0x801
+	const std::uint8_t Extension[] = {0x00, 0x00, 0x01, 0xB5, 0x14, 0x8A, 0x10, 0x03, 0x00, 0x00};
+	Data.insert(Data.end(), std::begin(Extension), std::end(Extension));
+
+	LibISDB::MPEG2Sequence Sequence;
+	Sequence.SetData(Data.data(), Data.size());
+	REQUIRE(Sequence.ParseHeader());
+	CHECK(Sequence.GetHorizontalSize() == 720);
+	CHECK(Sequence.GetVerticalSize() == 480);
+	CHECK(Sequence.GetLoadIntraQuantiserMatrix());
+	CHECK(Sequence.GetBitRate() == ((0x801_u32 << 18) | 0x12345_u32));
+}
+
+
+#include "../LibISDB/MediaParsers/ADTSParser.hpp"
+
+namespace
+{
+
+// AAC LC, 48kHz, stereo, protection_absent = 1
+std::vector<std::uint8_t> MakeADTSFrame(std::uint8_t SamplingFreqIndex, std::uint16_t FrameLength)
+{
+	std::vector<std::uint8_t> Frame(FrameLength, 0x00);
+	Frame[0] = 0xFF;
+	Frame[1] = 0xF1;
+	Frame[2] = static_cast<std::uint8_t>((1 << 6) | (SamplingFreqIndex << 2));
+	Frame[3] = static_cast<std::uint8_t>((2 << 6) | ((FrameLength >> 11) & 0x03));
+	Frame[4] = static_cast<std::uint8_t>(FrameLength >> 3);
+	Frame[5] = static_cast<std::uint8_t>(((FrameLength & 0x07) << 5) | 0x1F);
+	Frame[6] = 0xFC;
+	return Frame;
+}
+
+class CountingADTSHandler
+	: public LibISDB::ADTSParser::FrameHandler
+{
+public:
+	void OnADTSFrame(const LibISDB::ADTSParser *pParser, const LibISDB::ADTSFrame *pFrame) override
+	{
+		Lengths.push_back(pFrame->GetFrameLength());
+	}
+
+	std::vector<std::uint16_t> Lengths;
+};
+
+}
+
+TEST_CASE("ADTSFrame rejects an undefined sampling frequency index", "[media][adts]")
+{
+	const std::vector<std::uint8_t> Data = MakeADTSFrame(13, 16);
+	LibISDB::ADTSFrame Frame;
+	Frame.SetData(Data.data(), Data.size());
+	CHECK_FALSE(Frame.ParseHeader());
+	CHECK(Frame.GetSamplingFreqIndex() == 13);
+	CHECK(Frame.GetSamplingFreq() == 0);
+
+	const std::vector<std::uint8_t> Valid = MakeADTSFrame(3, 16);
+	Frame.SetData(Valid.data(), Valid.size());
+	REQUIRE(Frame.ParseHeader());
+	CHECK(Frame.GetSamplingFreq() == 48000);
+}
+
+TEST_CASE("ADTSParser syncs on a frame preceded by an extra 0xFF", "[media][adts]")
+{
+	std::vector<std::uint8_t> Data = {0xFF};
+	const std::vector<std::uint8_t> First = MakeADTSFrame(3, 20);
+	const std::vector<std::uint8_t> Second = MakeADTSFrame(3, 24);
+	Data.insert(Data.end(), First.begin(), First.end());
+	Data.insert(Data.end(), Second.begin(), Second.end());
+
+	CountingADTSHandler Handler;
+	LibISDB::ADTSParser Parser(&Handler);
+	Parser.StoreES(Data.data(), Data.size());
+	CHECK(Handler.Lengths == std::vector<std::uint16_t>{20, 24});
+}
+
+
 #include "../LibISDB/TS/TSPacket.hpp"
 
 TEST_CASE("TSPacket payload stays inside the packet", "[ts][packet]")
