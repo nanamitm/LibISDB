@@ -39,6 +39,7 @@ struct AVCodecContext;
 struct AVPacket;
 struct AVFrame;
 struct SwrContext;
+struct AVChannelLayout;
 
 
 namespace LibISDB::DirectShow
@@ -72,11 +73,9 @@ namespace LibISDB::DirectShow
 		AVPacket *m_pPacket;
 		AVFrame *m_pFrame;
 		SwrContext *m_pSwrContext;
-		int m_SwrChannels;
+		AVChannelLayout *m_pSwrInLayout;
 		int m_SwrSampleRate;
 		int m_SwrSampleFormat;
-		int m_SwrChannelOrder;
-		uint64_t m_SwrChannelMask;
 		uint8_t m_LastChannelConfig;
 		DataBuffer m_PCMBuffer;
 	};
