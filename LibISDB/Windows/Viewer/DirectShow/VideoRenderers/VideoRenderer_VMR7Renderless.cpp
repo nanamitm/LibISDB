@@ -110,22 +110,23 @@ STDMETHODIMP_(ULONG) VideoRenderer_VMR7Renderless::AddRef()
 
 STDMETHODIMP_(ULONG) VideoRenderer_VMR7Renderless::Release()
 {
-	const LONG Result = ::InterlockedDecrement(&m_RefCount);
-	if (Result == 0)
-		delete this;
-	return Result;
+	return ::InterlockedDecrement(&m_RefCount);
 }
 
 
 STDMETHODIMP VideoRenderer_VMR7Renderless::AllocateSurface(
 	DWORD_PTR dwUserID, VMRALLOCATIONINFO *lpAllocInfo, DWORD *lpdwBuffer, LPDIRECTDRAWSURFACE7 *lplpSurface)
 {
+	if (!m_SurfaceAllocator)
+		return E_FAIL;
 	return m_SurfaceAllocator->AllocateSurface(dwUserID, lpAllocInfo, lpdwBuffer, lplpSurface);
 }
 
 
 STDMETHODIMP VideoRenderer_VMR7Renderless::FreeSurface(DWORD_PTR dwUserID)
 {
+	if (!m_SurfaceAllocator)
+		return S_OK;
 	return m_SurfaceAllocator->FreeSurface(dwUserID);
 }
 
@@ -133,6 +134,8 @@ STDMETHODIMP VideoRenderer_VMR7Renderless::FreeSurface(DWORD_PTR dwUserID)
 STDMETHODIMP VideoRenderer_VMR7Renderless::PrepareSurface(
 	DWORD_PTR dwUserID, LPDIRECTDRAWSURFACE7 lplpSurface, DWORD dwSurfaceFlags)
 {
+	if (!m_SurfaceAllocator)
+		return E_FAIL;
 	return m_SurfaceAllocator->PrepareSurface(dwUserID, lplpSurface, dwSurfaceFlags);
 }
 
@@ -140,6 +143,8 @@ STDMETHODIMP VideoRenderer_VMR7Renderless::PrepareSurface(
 STDMETHODIMP VideoRenderer_VMR7Renderless::AdviseNotify(
 	IVMRSurfaceAllocatorNotify *lpIVMRSurfAllocNotify)
 {
+	if (!m_SurfaceAllocator)
+		return E_FAIL;
 	return m_SurfaceAllocator->AdviseNotify(lpIVMRSurfAllocNotify);
 }
 
@@ -147,18 +152,24 @@ STDMETHODIMP VideoRenderer_VMR7Renderless::AdviseNotify(
 STDMETHODIMP VideoRenderer_VMR7Renderless::AdviseSurfaceAllocator(
 	DWORD_PTR dwUserID, IVMRSurfaceAllocator *lpIVRMSurfaceAllocator)
 {
+	if (!m_SurfaceAllocatorNotify)
+		return E_FAIL;
 	return m_SurfaceAllocatorNotify->AdviseSurfaceAllocator(dwUserID, lpIVRMSurfaceAllocator);
 }
 
 
 STDMETHODIMP VideoRenderer_VMR7Renderless::SetDDrawDevice(LPDIRECTDRAW7 lpDDrawDevice, HMONITOR hMonitor)
 {
-    return m_SurfaceAllocatorNotify->SetDDrawDevice(lpDDrawDevice, hMonitor);
+	if (!m_SurfaceAllocatorNotify)
+		return E_FAIL;
+	return m_SurfaceAllocatorNotify->SetDDrawDevice(lpDDrawDevice, hMonitor);
 }
 
 
 STDMETHODIMP VideoRenderer_VMR7Renderless::ChangeDDrawDevice(LPDIRECTDRAW7 lpDDrawDevice, HMONITOR hMonitor)
 {
+	if (!m_SurfaceAllocatorNotify)
+		return E_FAIL;
 	return m_SurfaceAllocatorNotify->ChangeDDrawDevice(lpDDrawDevice, hMonitor);
 }
 
@@ -232,24 +243,32 @@ STDMETHODIMP VideoRenderer_VMR7Renderless::RestoreDDrawSurfaces()
 
 STDMETHODIMP VideoRenderer_VMR7Renderless::NotifyEvent(LONG EventCode, LONG_PTR lp1, LONG_PTR lp2)
 {
+	if (!m_SurfaceAllocatorNotify)
+		return E_FAIL;
 	return m_SurfaceAllocatorNotify->NotifyEvent(EventCode, lp1, lp2);
 }
 
 
 STDMETHODIMP VideoRenderer_VMR7Renderless::SetBorderColor(COLORREF clr)
 {
+	if (!m_SurfaceAllocatorNotify)
+		return E_FAIL;
 	return m_SurfaceAllocatorNotify->SetBorderColor(clr);
 }
 
 
 STDMETHODIMP VideoRenderer_VMR7Renderless::StartPresenting(DWORD_PTR dwUserID)
 {
+	if (!m_ImagePresenter)
+		return E_FAIL;
 	return m_ImagePresenter->StartPresenting(dwUserID);
 }
 
 
 STDMETHODIMP VideoRenderer_VMR7Renderless::StopPresenting(DWORD_PTR dwUserID)
 {
+	if (!m_ImagePresenter)
+		return S_OK;
 	return m_ImagePresenter->StopPresenting(dwUserID);
 }
 
@@ -322,6 +341,8 @@ STDMETHODIMP VideoRenderer_VMR7Renderless::PresentImage(
 	}
 #endif
 
+	if (!m_ImagePresenter)
+		return E_FAIL;
 	return m_ImagePresenter->PresentImage(dwUserID, lpPresInfo);
 }
 
@@ -384,12 +405,14 @@ bool VideoRenderer_VMR7Renderless::Initialize(
 	IFilterGraph2 *pFilterGraph2;
 	hr = pGraphBuilder->QueryInterface(IID_PPV_ARGS(&pFilterGraph2));
 	if (FAILED(hr)) {
+		Finalize();
 		SetHRESULTError(hr, LIBISDB_STR("IFilterGraph2を取得できません。"));
 		return false;
 	}
 	hr = pFilterGraph2->RenderEx(pInputPin, AM_RENDEREX_RENDERTOEXISTINGRENDERERS, nullptr);
 	pFilterGraph2->Release();
 	if (FAILED(hr)) {
+		Finalize();
 		SetHRESULTError(hr, LIBISDB_STR("映像レンダラを構築できません。"));
 		return false;
 	}
@@ -409,8 +432,14 @@ bool VideoRenderer_VMR7Renderless::Finalize()
 {
 	ReleaseSurfaces();
 
-	m_SurfaceAllocatorNotify.Release();
-	m_SurfaceAllocator.Release();
+	if (m_SurfaceAllocatorNotify) {
+		m_SurfaceAllocatorNotify->AdviseSurfaceAllocator(1234, nullptr);
+		m_SurfaceAllocatorNotify.Release();
+	}
+	if (m_SurfaceAllocator) {
+		m_SurfaceAllocator->AdviseNotify(nullptr);
+		m_SurfaceAllocator.Release();
+	}
 	m_ImagePresenter.Release();
 
 	VideoRenderer::Finalize();
