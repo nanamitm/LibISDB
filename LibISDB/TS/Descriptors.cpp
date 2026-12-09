@@ -500,6 +500,8 @@ bool ExtendedEventDescriptor::StoreContents(const uint8_t *pPayload)
 			Pos += DescriptionLength;
 		}
 
+		if (Pos >= EndPos)
+			break;
 		const uint8_t CharLength = pPayload[Pos++];
 		if (Pos + CharLength > EndPos)
 			break;
@@ -806,7 +808,7 @@ bool DigitalCopyControlDescriptor::StoreContents(const uint8_t *pPayload)
 			return false;
 
 		while (Pos + 2 <= EndPos) {
-			ComponentControlInfo Info;
+			ComponentControlInfo Info{};
 
 			Info.ComponentTag                = pPayload[Pos++];
 			Info.DigitalRecordingControlData = pPayload[Pos] >> 6;
@@ -1122,7 +1124,7 @@ bool DownloadContentDescriptor::StoreContents(const uint8_t *pPayload)
 	m_Info.AddOn             = (pPayload[0] & 0x40) != 0;
 	m_Info.CompatibilityFlag = (pPayload[0] & 0x20) != 0;
 	m_Info.ModuleInfoFlag    = (pPayload[0] & 0x10) != 0;
-	m_Info.TextInfoFlag      = (pPayload[0] & 0x80) != 0;
+	m_Info.TextInfoFlag      = (pPayload[0] & 0x08) != 0;
 	m_Info.ComponentSize     = Load32(&pPayload[1]);
 	m_Info.DownloadID        = Load32(&pPayload[5]);
 	m_Info.TimeOutValueDII   = Load32(&pPayload[9]);
@@ -1136,9 +1138,9 @@ bool DownloadContentDescriptor::StoreContents(const uint8_t *pPayload)
 			return false;
 		const uint16_t CompatibilityDescriptorLength = Load16(&pPayload[Pos + 0]);
 		const uint16_t DescriptorCount               = Load16(&pPayload[Pos + 2]);
-		Pos += 4;
-		if (Pos + CompatibilityDescriptorLength > m_Length)
+		if ((CompatibilityDescriptorLength < 2) || (Pos + 2 + CompatibilityDescriptorLength > m_Length))
 			return false;
+		Pos += 4;
 		m_Info.CompatibilityDescriptor.DescriptorList.resize(DescriptorCount);
 		for (auto &Descriptor : m_Info.CompatibilityDescriptor.DescriptorList) {
 			if (Pos + 11 > m_Length)
@@ -1169,7 +1171,10 @@ bool DownloadContentDescriptor::StoreContents(const uint8_t *pPayload)
 
 	m_Info.ModuleList.clear();
 	if (m_Info.ModuleInfoFlag) {
+		if (Pos + 2 > m_Length)
+			return false;
 		const uint16_t NumOfModules = Load16(&pPayload[Pos]);
+		Pos += 2;
 
 		m_Info.ModuleList.resize(NumOfModules);
 
@@ -2331,11 +2336,11 @@ bool DataComponentDescriptor::StoreContents(const uint8_t *pPayload)
 {
 	if (m_Tag != TAG)
 		return false;
-	if (m_Length < 1)
+	if (m_Length < 2)
 		return false;
 
-	m_DataComponentID = pPayload[0];
-	m_AdditionalDataComponentInfo.SetData(&pPayload[1], m_Length - 1);
+	m_DataComponentID = Load16(&pPayload[0]);
+	m_AdditionalDataComponentInfo.SetData(&pPayload[2], m_Length - 2);
 
 	return true;
 }
