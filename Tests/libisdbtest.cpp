@@ -2955,6 +2955,78 @@ TEST_CASE("StreamBuffer PushBack", "[base][streambuffer]")
 
 #include "../LibISDB/Base/JISKanjiMap.hpp"
 
+TEST_CASE("DataBuffer can append its own data", "[base][databuffer]")
+{
+	std::vector<std::uint8_t> Expected(4096);
+	for (size_t i = 0; i < Expected.size(); i++)
+		Expected[i] = static_cast<std::uint8_t>(i * 7);
+
+	LibISDB::DataBuffer Buffer;
+	Buffer.SetData(Expected.data(), Expected.size());
+	REQUIRE(Buffer.GetBufferSize() == Expected.size());
+
+	// Growing the buffer moves the data the source pointer refers to
+	CHECK(Buffer.AddData(Buffer.GetData(), Buffer.GetSize()) == Expected.size() * 2);
+	REQUIRE(Buffer.GetSize() == Expected.size() * 2);
+	CHECK(std::memcmp(Buffer.GetData(), Expected.data(), Expected.size()) == 0);
+	CHECK(std::memcmp(Buffer.GetData() + Expected.size(), Expected.data(), Expected.size()) == 0);
+}
+
+
+#include "../LibISDB/Base/DataStorage.hpp"
+
+TEST_CASE("MemoryDataStorage starts at the beginning after Free", "[base][storage]")
+{
+	LibISDB::MemoryDataStorage Storage;
+	REQUIRE(Storage.Allocate(16));
+	CHECK(Storage.Write("ABCDEFGH", 8) == 8);
+	CHECK(Storage.GetPos() == 8);
+
+	Storage.Free();
+	REQUIRE(Storage.Allocate(16));
+	CHECK(Storage.GetPos() == 0);
+	CHECK(Storage.Write("XY", 2) == 2);
+	CHECK(Storage.GetDataSize() == 2);
+}
+
+
+#include "../LibISDB/Base/ErrorHandler.hpp"
+
+TEST_CASE("ErrorString can be assigned its own string", "[base][error]")
+{
+	LibISDB::ErrorString Str;
+	Str = LIBISDB_STR("Error message");
+	Str = Str.c_str();
+	REQUIRE(Str.c_str() != nullptr);
+	CHECK(LibISDB::StringView(Str.c_str()) == LIBISDB_STR("Error message"));
+}
+
+
+TEST_CASE("ARIBString COL at the end of the data", "[base][string]")
+{
+	// COL 0x20 needs one more byte; the byte after SrcLength must not be read
+	const std::uint8_t Data[] = {0x90, 0x20, 0x41};
+	LibISDB::ARIBStringDecoder Decoder;
+	LibISDB::String Str;
+	CHECK_FALSE(Decoder.Decode(Data, 2, &Str));
+}
+
+
+#include "../LibISDB/Utilities/StringUtilities.hpp"
+
+TEST_CASE("ToUpper and ToLower accept chars above 0x7F", "[utility][string]")
+{
+	CHECK(LibISDB::ToUpper('a') == 'A');
+	CHECK(LibISDB::ToLower('A') == 'a');
+	// Negative as char; must not be passed to toupper() as a negative int
+	const char High = static_cast<char>(0xE9);
+	// The result depends on the locale (0xE9 is e-acute in Windows-1252), so compare
+	// with the C library given the value as unsigned char
+	CHECK(LibISDB::ToUpper(High) == static_cast<char>(std::toupper(0xE9)));
+	CHECK(LibISDB::ToLower(High) == static_cast<char>(std::tolower(0xE9)));
+}
+
+
 TEST_CASE("JIS X 0213 supplementary kanji in UTF-16", "[base][string]")
 {
 	// Plane 2, row 1 cell 1 is U+20089
