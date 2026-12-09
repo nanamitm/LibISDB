@@ -68,7 +68,9 @@ AACDecoder_FFmpeg::AACDecoder_FFmpeg() noexcept
 	, m_pPacket(nullptr)
 	, m_pFrame(nullptr)
 	, m_pSwrContext(nullptr)
-	, m_SwrChannels(0)
+	, m_pSwrInLayout(nullptr)
+	, m_SwrSampleRate(0)
+	, m_SwrSampleFormat(-1)
 	, m_LastChannelConfig(0xFF)
 {
 }
@@ -190,7 +192,12 @@ void AACDecoder_FFmpeg::CloseDecoder()
 		::swr_free(&m_pSwrContext);
 		m_pSwrContext = nullptr;
 	}
-	m_SwrChannels = 0;
+	if (m_pSwrInLayout != nullptr) {
+		::av_channel_layout_uninit(m_pSwrInLayout);
+		::av_freep(&m_pSwrInLayout);
+	}
+	m_SwrSampleRate = 0;
+	m_SwrSampleFormat = -1;
 
 	if (m_pFrame != nullptr) {
 		::av_frame_free(&m_pFrame);
@@ -257,7 +264,12 @@ bool AACDecoder_FFmpeg::DecodeFrame(const ADTSFrame *pFrame, ReturnArg<DecodeFra
 	// FFmpeg の AAC デコーダはプレーナ float (AV_SAMPLE_FMT_FLTP) で出力する。
 	// FAAD2 / FDK AAC と同じ、インタリーブされた 16bit PCM に変換して
 	// 下流に渡す。
-	if ((m_pSwrContext == nullptr) || (m_SwrChannels != Channels)) {
+	// 入力レイアウトは順序 (native / custom / unspec) を問わず av_channel_layout_compare() で比較する
+	if ((m_pSwrContext == nullptr)
+			|| (m_pSwrInLayout == nullptr)
+			|| (::av_channel_layout_compare(m_pSwrInLayout, &m_pFrame->ch_layout) != 0)
+			|| (m_SwrSampleRate != SampleRate)
+			|| (m_SwrSampleFormat != m_pFrame->format)) {
 		if (m_pSwrContext != nullptr) {
 			::swr_free(&m_pSwrContext);
 			m_pSwrContext = nullptr;
@@ -284,8 +296,17 @@ bool AACDecoder_FFmpeg::DecodeFrame(const ADTSFrame *pFrame, ReturnArg<DecodeFra
 			return false;
 		}
 
+		if (m_pSwrInLayout == nullptr)
+			m_pSwrInLayout = static_cast<AVChannelLayout *>(::av_mallocz(sizeof(AVChannelLayout)));
+		if ((m_pSwrInLayout == nullptr)
+				|| (::av_channel_layout_copy(m_pSwrInLayout, &m_pFrame->ch_layout) < 0)) {
+			::swr_free(&pSwr);
+			return false;
+		}
+
 		m_pSwrContext = pSwr;
-		m_SwrChannels = Channels;
+		m_SwrSampleRate = SampleRate;
+		m_SwrSampleFormat = m_pFrame->format;
 	}
 
 	const size_t RequiredSize =

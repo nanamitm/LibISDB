@@ -208,9 +208,14 @@ void TSSourcePin::Flush()
 {
 	LIBISDB_TRACE(LIBISDB_STR("TSSourcePin::Flush()\n"));
 
-	Reset();
+	m_Flushing.store(true, std::memory_order_release);
 	DeliverBeginFlush();
-	DeliverEndFlush();
+	{
+		BlockLock Lock(m_DeliverLock);
+		Reset();
+		DeliverEndFlush();
+		m_Flushing.store(false, std::memory_order_release);
+	}
 }
 
 
@@ -315,6 +320,9 @@ void TSSourcePin::StreamingLoop()
 
 bool TSSourcePin::ProcessStream()
 {
+	if (m_Flushing.load(std::memory_order_acquire))
+		return false;
+
 	if (m_Buffering) {
 		const int PoolPercentage = m_InitialPoolPercentage;
 
@@ -333,6 +341,10 @@ bool TSSourcePin::ProcessStream()
 	}
 
 	if (m_SrcStream.IsDataAvailable()) {
+		BlockLock DeliverLock(m_DeliverLock);
+		if (m_Flushing.load(std::memory_order_acquire))
+			return false;
+
 		if (m_NewSegment.exchange(false, std::memory_order_acq_rel)) {
 			DeliverNewSegment(0, std::numeric_limits<REFERENCE_TIME>::max(), 1.0);
 			// サンプルを送れなかった場合も次のサンプルに引き継ぐ

@@ -167,8 +167,6 @@ void TSSourceFilter::Reset()
 
 void TSSourceFilter::Flush()
 {
-	CAutoLock Lock(m_pLock);
-
 	if (m_pSrcPin)
 		m_pSrcPin->Flush();
 	if (m_pAudioSrcPin)
