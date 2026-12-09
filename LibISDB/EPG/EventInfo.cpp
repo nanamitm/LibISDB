@@ -153,7 +153,7 @@ bool EventInfo::GetEndTimeUTC(ReturnArg<DateTime> Time) const
 
 	if (StartTime.IsValid()) {
 		Time = StartTime;
-		if (Time->OffsetSeconds((-9 * 60 * 60) + Duration))
+		if (Time->OffsetSeconds(static_cast<long>(Duration) - (9L * 60 * 60)))
 			return true;
 	}
 
