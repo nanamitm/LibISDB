@@ -2370,6 +2370,133 @@ TEST_CASE("EPGDataFile saves through a temporary file", "[epg][file]")
 }
 
 
+namespace
+{
+
+// EIT[p/f actual] section for service 0x00E4 carrying one named event on 2026-08-29
+std::vector<std::uint8_t> MakeEITPfSection(std::uint8_t SectionNumber, std::uint16_t EventID, std::uint8_t HourBCD)
+{
+	std::vector<std::uint8_t> Section = {
+		0x4E, 0xF0, 0x24,
+		0x00, 0xE4,             // service_id
+		0xC1,                   // version_number 0, current_next_indicator 1
+		SectionNumber, 0x01,    // section_number, last_section_number
+		0x40, 0x10,             // transport_stream_id
+		0x00, 0x04,             // original_network_id
+		0x01, 0x4E,             // segment_last_section_number, last_table_id
+		static_cast<std::uint8_t>(EventID >> 8), static_cast<std::uint8_t>(EventID & 0xFF),
+		0xEF, 0x61, HourBCD, 0x30, 0x00, // start_time (MJD 2026-08-29)
+		0x01, 0x00, 0x00,       // duration 1:00:00
+		0x80, 0x09,             // running_status 4, descriptors_loop_length
+		// short_event_descriptor: "jpn", event_name "A" (LS1 + 0x41), no text
+		0x4D, 0x07, 0x6A, 0x70, 0x6E, 0x02, 0x0E, 0x41, 0x00,
+	};
+	const std::uint32_t CRC = LibISDB::CRC32MPEG2::Calc(Section.data(), Section.size());
+	for (int Shift = 24; Shift >= 0; Shift -= 8)
+		Section.push_back(static_cast<std::uint8_t>(CRC >> Shift));
+	return Section;
+}
+
+}
+
+TEST_CASE("EIT[p/f] section_number decides present or following", "[epg][database]")
+{
+	LibISDB::EPGDatabase Database;
+	Database.SetNoPastEvents(false); // the test events are in the past
+	LibISDB::EITPfScheduleTable Table;
+	Table.SetSectionHandler(
+		[&](const LibISDB::PSITableBase *pTable, const LibISDB::PSISection *pSection) {
+			const LibISDB::EITTable *pEIT = Table.GetLastUpdatedEITTable();
+			if (pEIT != nullptr)
+				Database.UpdateSection(&Table, pEIT);
+		});
+
+	std::vector<std::uint8_t> Payload = {0x00}; // pointer_field
+	for (const auto &Section : {MakeEITPfSection(0, 0x2000, 0x21), MakeEITPfSection(1, 0x2001, 0x22)})
+		Payload.insert(Payload.end(), Section.begin(), Section.end());
+	const LibISDB::TSPacket Packet = MakeTestPacket(LibISDB::PID_HEIT, Payload);
+	Table.StorePacket(&Packet);
+
+	LibISDB::EventInfo Present, Following;
+	REQUIRE(Database.GetEventInfo(0x0004, 0x4010, 0x00E4, 0x2000, &Present));
+	REQUIRE(Database.GetEventInfo(0x0004, 0x4010, 0x00E4, 0x2001, &Following));
+	CHECK(!!(Present.Type & LibISDB::EventInfo::TypeFlag::Present));
+	CHECK_FALSE(!!(Present.Type & LibISDB::EventInfo::TypeFlag::Following));
+	CHECK(!!(Following.Type & LibISDB::EventInfo::TypeFlag::Following));
+	CHECK_FALSE(!!(Following.Type & LibISDB::EventInfo::TypeFlag::Present));
+}
+
+TEST_CASE("EventInfo end time in UTC", "[epg][event]")
+{
+	const LibISDB::EventInfo Event = MakeTestEvent(0x1000, 1000); // 2026-08-29 21:30 JST, 1 hour
+	LibISDB::DateTime End;
+	REQUIRE(Event.GetEndTimeUTC(&End));
+	CHECK(End.Year == 2026);
+	CHECK(End.Month == 8);
+	CHECK(End.Day == 29);
+	CHECK(End.Hour == 13);
+	CHECK(End.Minute == 30);
+}
+
+TEST_CASE("EPGDatabase enumeration and merge edge cases", "[epg][database]")
+{
+	const LibISDB::EPGDatabase::ServiceInfo Service(0x0004, 0x4010, 0x00E4);
+	LibISDB::EPGDatabase Database;
+	LibISDB::EPGDatabase::EventList Events;
+	Events.push_back(MakeTestEvent(0x1000, 1000));
+	REQUIRE(Database.SetServiceEventList(Service, std::move(Events)));
+
+	SECTION("A range whose earliest time is after the latest is empty") {
+		LibISDB::DateTime Earliest = MakeTestEvent(0x1000, 1000).StartTime;
+		LibISDB::DateTime Latest = Earliest;
+		Earliest.OffsetHours(2);
+		Latest.OffsetHours(-2);
+		int Count = 0;
+		CHECK(Database.EnumEventsSortedByTime(
+			Service.NetworkID, Service.TransportStreamID, Service.ServiceID, &Earliest, &Latest,
+			[&](const LibISDB::EventInfo &) { Count++; return true; }));
+		CHECK(Count == 0);
+	}
+
+	SECTION("Merging a database into itself is rejected") {
+		CHECK_FALSE(Database.Merge(&Database));
+		CHECK_FALSE(Database.MergeService(&Database, Service.NetworkID, Service.TransportStreamID, Service.ServiceID));
+	}
+}
+
+TEST_CASE("EPGDataFile keeps the updated time of events", "[epg][file]")
+{
+	const std::filesystem::path Path =
+		std::filesystem::temp_directory_path() / "libisdbtest_EPGDataFile_UpdatedTime.dat";
+	std::error_code ec;
+	std::filesystem::remove(Path, ec);
+
+	const LibISDB::EPGDatabase::ServiceInfo Service(0x0004, 0x4010, 0x00E4);
+	LibISDB::EPGDatabase Database;
+	LibISDB::EPGDatabase::EventList Events;
+	Events.push_back(MakeTestEvent(0x1000, 123456789));
+	REQUIRE(Database.SetServiceEventList(Service, std::move(Events)));
+
+	{
+		LibISDB::EPGDataFile File;
+		REQUIRE(File.Open(&Database, ToLibISDBPath(Path), LibISDB::EPGDataFile::OpenFlag::Write));
+		REQUIRE(File.Save());
+	}
+
+	LibISDB::EPGDatabase Loaded;
+	{
+		LibISDB::EPGDataFile File;
+		REQUIRE(File.Open(&Loaded, ToLibISDBPath(Path), LibISDB::EPGDataFile::OpenFlag::Read));
+		REQUIRE(File.Load());
+	}
+	std::filesystem::remove(Path, ec);
+
+	LibISDB::EventInfo Event;
+	REQUIRE(Loaded.GetEventInfo(Service.NetworkID, Service.TransportStreamID, Service.ServiceID, 0x1000, &Event));
+	CHECK(Event.UpdatedTime == 123456789);
+}
+
+
 #include "../LibISDB/Utilities/Thread.hpp"
 #include <atomic>
 
