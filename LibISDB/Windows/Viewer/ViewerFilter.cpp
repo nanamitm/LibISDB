@@ -172,6 +172,7 @@ void LAVVideoDecoder_NotifyEndOfSegment(COMPointer<IBaseFilter> &Filter, const S
 				pPinSegmentEx->EndOfSegment();
 				pPinSegmentEx->Release();
 			}
+			pPin->Release();
 		}
 	}
 }
@@ -472,8 +473,8 @@ bool ViewerFilter::OpenViewer(const OpenSettings &Settings)
 				throw ErrorDescription(HRESULTErrorCode(hr), LIBISDB_STR("MPEG-2 Demultiplexerをフィルタグラフに追加できません。"));
 
 			// IMpeg2Demultiplexerインタフェースのクエリー
-			IMpeg2Demultiplexer *pMpeg2Demuxer;
-			hr = m_MPEG2DemuxerFilter.QueryInterface(&pMpeg2Demuxer);
+			COMPointer<IMpeg2Demultiplexer> Mpeg2Demuxer;
+			hr = m_MPEG2DemuxerFilter.QueryInterface(&Mpeg2Demuxer);
 			if (FAILED(hr)) {
 				throw ErrorDescription(
 					HRESULTErrorCode(hr),
@@ -490,13 +491,12 @@ bool ViewerFilter::OpenViewer(const OpenSettings &Settings)
 					throw ErrorDescription(HRESULTErrorCode(hr));
 				// 映像出力ピン作成
 				WCHAR szName[] = L"Video";
-				hr = pMpeg2Demuxer->CreateOutputPin(&MediaTypeVideo, szName, OutputVideoPin.GetPP());
+				hr = Mpeg2Demuxer->CreateOutputPin(&MediaTypeVideo, szName, OutputVideoPin.GetPP());
 				if (FAILED(hr)) {
-					pMpeg2Demuxer->Release();
 					throw ErrorDescription(HRESULTErrorCode(hr), LIBISDB_STR("MPEG-2 Demultiplexerの映像出力ピンを作成できません。"));
 				}
 			}
-			pMpeg2Demuxer->Release();
+			Mpeg2Demuxer.Release();
 			if (OutputVideoPin) {
 				// 映像出力ピンのIMPEG2PIDMapインタフェースのクエリー
 				hr = OutputVideoPin.QueryInterface(&m_MPEG2DemuxerVideoMap);
@@ -914,6 +914,7 @@ bool ViewerFilter::OpenViewer(const OpenSettings &Settings)
 		}
 
 		OutputPin.Release();
+		OutputAudioSrcPin.Release();
 		OutputAudioPin.Release();
 		OutputVideoPin.Release();
 
@@ -2032,12 +2033,13 @@ bool ViewerFilter::DrawText(LPCTSTR pszText, int x, int y, HFONT hfont, COLORREF
 	}
 	if (!m_ImageMixer->GetMapSize(&Width, &Height))
 		return false;
-	m_ResizeLock.Lock();
-	if ((m_VideoInfo.OriginalWidth == 0) || (m_VideoInfo.OriginalHeight == 0))
-		return false;
-	x = x * Width / m_VideoInfo.OriginalWidth;
-	y = y * Height / m_VideoInfo.OriginalHeight;
-	m_ResizeLock.Unlock();
+	{
+		BlockLock Lock(m_ResizeLock);
+		if ((m_VideoInfo.OriginalWidth == 0) || (m_VideoInfo.OriginalHeight == 0))
+			return false;
+		x = x * Width / m_VideoInfo.OriginalWidth;
+		y = y * Height / m_VideoInfo.OriginalHeight;
+	}
 	return m_ImageMixer->SetText(pszText, x, y, hfont, Color, Opacity);
 }
 
@@ -2179,7 +2181,7 @@ void ViewerFilter::ConnectVideoDecoder(
 
 	const bool Default = StringIsEmpty(pszDecoderName);
 	bool ConnectSuccess = false;
-	HRESULT hr;
+	HRESULT hr = E_FAIL;
 	String FilterName;
 
 	if (m_KnownDecoderManager.IsMediaSupported(MediaSubType)
