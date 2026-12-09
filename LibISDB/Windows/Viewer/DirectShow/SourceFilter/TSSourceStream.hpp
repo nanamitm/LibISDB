@@ -67,7 +67,7 @@ namespace LibISDB::DirectShow
 		void SetExcludeAudio(bool Enable);
 		void SetPMTPID(uint16_t PID);
 		void SetPCRPID(uint16_t PID);
-		long long GetPTSDuration() const noexcept { return m_PTSDuration; }
+		long long GetPTSDuration() const noexcept { return m_PTSDuration.load(std::memory_order_acquire); }
 
 	private:
 		struct PacketPTSData {
@@ -100,7 +100,7 @@ namespace LibISDB::DirectShow
 		long long m_VideoPTSPrev;
 		long long m_AudioPTS;
 		long long m_AudioPTSPrev;
-		long long m_PTSDuration;
+		std::atomic<long long> m_PTSDuration;
 		uint16_t m_VideoPID;
 		uint16_t m_AudioPID;
 		uint16_t m_MapAudioPID;

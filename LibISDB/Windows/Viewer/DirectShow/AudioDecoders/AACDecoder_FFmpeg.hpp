@@ -73,6 +73,10 @@ namespace LibISDB::DirectShow
 		AVFrame *m_pFrame;
 		SwrContext *m_pSwrContext;
 		int m_SwrChannels;
+		int m_SwrSampleRate;
+		int m_SwrSampleFormat;
+		int m_SwrChannelOrder;
+		uint64_t m_SwrChannelMask;
 		uint8_t m_LastChannelConfig;
 		DataBuffer m_PCMBuffer;
 	};
