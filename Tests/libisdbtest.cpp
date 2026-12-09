@@ -2669,8 +2669,10 @@ TEST_CASE("ToUpper and ToLower accept chars above 0x7F", "[utility][string]")
 	CHECK(LibISDB::ToLower('A') == 'a');
 	// Negative as char; must not be passed to toupper() as a negative int
 	const char High = static_cast<char>(0xE9);
-	CHECK(LibISDB::ToUpper(High) == High);
-	CHECK(LibISDB::ToLower(High) == High);
+	// The result depends on the locale (0xE9 is e-acute in Windows-1252), so compare
+	// with the C library given the value as unsigned char
+	CHECK(LibISDB::ToUpper(High) == static_cast<char>(std::toupper(0xE9)));
+	CHECK(LibISDB::ToLower(High) == static_cast<char>(std::tolower(0xE9)));
 }
 
 
