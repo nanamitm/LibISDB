@@ -721,6 +721,134 @@ TEST_CASE("TSPacket payload stays inside the packet", "[ts][packet]")
 }
 
 
+#include "../LibISDB/TS/Descriptors.hpp"
+#include "../LibISDB/TS/PESPacket.hpp"
+
+namespace
+{
+
+// Exposes the parsed contents, which DownloadContentDescriptor has no getters for
+class TestDownloadContentDescriptor
+	: public LibISDB::DownloadContentDescriptor
+{
+public:
+	using DownloadContentDescriptor::m_Info;
+};
+
+}
+
+TEST_CASE("TSPacket copies keep the payload in their own buffer", "[ts][packet]")
+{
+	std::uint8_t Raw[188];
+	for (size_t i = 0; i < std::size(Raw); i++)
+		Raw[i] = static_cast<std::uint8_t>(i);
+	Raw[0] = 0x47;
+	Raw[1] = 0x01;
+	Raw[2] = 0x00;
+	Raw[3] = 0x10; // payload only
+
+	LibISDB::TSPacket Src;
+	REQUIRE(Src.SetData(Raw, sizeof(Raw)) == sizeof(Raw));
+	REQUIRE(Src.ParsePacket() == LibISDB::TSPacket::ParseResult::OK);
+
+	const auto CheckCopy = [&](const LibISDB::TSPacket &Copy) {
+		REQUIRE(Copy.GetSize() == sizeof(Raw));
+		CHECK(std::memcmp(Copy.GetData(), Raw, sizeof(Raw)) == 0);
+		CHECK(Copy.GetPID() == 0x0100);
+		CHECK(Copy.GetPayloadSize() == 184);
+		CHECK(Copy.GetPayloadData() == Copy.GetData() + 4);
+	};
+
+	SECTION("Copy construction") {
+		auto Copy = std::make_unique<LibISDB::TSPacket>(Src);
+		CheckCopy(*Copy);
+	}
+
+	SECTION("Copy assignment") {
+		auto Copy = std::make_unique<LibISDB::TSPacket>();
+		*Copy = Src;
+		CheckCopy(*Copy);
+	}
+}
+
+TEST_CASE("DataComponentDescriptor reads a 16-bit data_component_id", "[ts][descriptor]")
+{
+	const std::uint8_t Data[] = {0xFD, 0x03, 0x00, 0x08, 0xAB};
+	LibISDB::DataComponentDescriptor Descriptor;
+	REQUIRE(Descriptor.Parse(Data, sizeof(Data)));
+	CHECK(Descriptor.GetDataComponentID() == 0x0008);
+	REQUIRE(Descriptor.GetAdditionalDataComponentInfo()->GetSize() == 1);
+	CHECK(Descriptor.GetAdditionalDataComponentInfo()->GetData()[0] == 0xAB);
+
+	// data_component_id needs two bytes
+	const std::uint8_t Short[] = {0xFD, 0x01, 0x00};
+	CHECK_FALSE(Descriptor.Parse(Short, sizeof(Short)));
+}
+
+TEST_CASE("DownloadContentDescriptor flags and module list", "[ts][descriptor]")
+{
+	const std::uint8_t Data[] = {
+		0xC9, 0x1B,
+		0x90,                         // reboot = 1, module_info_flag = 1, text_info_flag = 0
+		0x00, 0x00, 0x10, 0x00,       // component_size
+		0x00, 0x00, 0x00, 0x01,       // download_id
+		0x00, 0x00, 0x00, 0x02,       // time_out_value_DII
+		0x00, 0x00, 0x04,             // leak_rate (22 bits) + reserved
+		0x40,                         // component_tag
+		0x00, 0x01,                   // num_of_modules
+		0x12, 0x34,                   // module_id
+		0x00, 0x00, 0x01, 0x00,       // module_size
+		0x00,                         // module_info_length
+		0x00,                         // private_data_length
+	};
+
+	TestDownloadContentDescriptor Descriptor;
+	REQUIRE(Descriptor.Parse(Data, sizeof(Data)));
+	CHECK(Descriptor.GetReboot());
+	CHECK(Descriptor.m_Info.ModuleInfoFlag);
+	CHECK_FALSE(Descriptor.m_Info.TextInfoFlag);
+	REQUIRE(Descriptor.m_Info.ModuleList.size() == 1);
+	CHECK(Descriptor.m_Info.ModuleList[0].ModuleID == 0x1234);
+	CHECK(Descriptor.m_Info.ModuleList[0].ModuleSize == 0x0100);
+}
+
+TEST_CASE("SIParameterDescriptor keeps the EIT[p/f] table_cycle", "[ts][descriptor]")
+{
+	const std::uint8_t Data[] = {
+		0xD7, 0x09,
+		0x01,             // parameter_version
+		0xE0, 0x00,       // update_time
+		0x4F, 0x01, 0x25, // EIT[p/f other], table_cycle 25
+		0x40, 0x01, 0x10, // NIT, table_cycle 10
+	};
+
+	LibISDB::SIParameterDescriptor Descriptor;
+	REQUIRE(Descriptor.Parse(Data, sizeof(Data)));
+	REQUIRE(Descriptor.GetTableCount() == 2);
+
+	LibISDB::SIParameterDescriptor::TableInfo Info;
+	REQUIRE(Descriptor.GetTableInfo(0, &Info));
+	CHECK(Info.TableID == LibISDB::SIParameterDescriptor::TABLE_ID_EIT_PF_OTHER);
+	CHECK(Info.EIT_PF.TableCycle == 25);
+	CHECK_FALSE(Info.HMLEIT.Valid);
+
+	REQUIRE(Descriptor.GetTableInfo(1, &Info));
+	CHECK(Info.TableID == LibISDB::SIParameterDescriptor::TABLE_ID_NIT);
+	CHECK(Info.NIT.TableCycle == 10);
+	CHECK_FALSE(Info.HMLEIT.Valid);
+}
+
+TEST_CASE("PESPacket has no PTS when the header is too short", "[ts][pes]")
+{
+	// PTS_DTS_flags = 2, but PES_header_data_length = 0 and no PTS bytes follow
+	const std::uint8_t Header[] = {0x00, 0x00, 0x01, 0xE0, 0x00, 0x00, 0x80, 0x80, 0x00};
+	LibISDB::PESPacket Packet;
+	Packet.SetData(Header, sizeof(Header));
+	REQUIRE(Packet.ParseHeader());
+	CHECK(Packet.GetPTSCount() == -1);
+}
+
+
 #include "../LibISDB/Filters/AsyncStreamingFilter.hpp"
 #include "../LibISDB/Filters/SourceFilter.hpp"
 #include <atomic>
