@@ -1776,6 +1776,30 @@ TEST_CASE("TSSourceFilter delivers queued packets to the connected pin", "[windo
 			CHECK(Found);
 		}
 
+		SECTION("Flush returns while the renderer holds a sample") {
+			// A paused renderer keeps the first sample in Receive(), so the streaming
+			// thread is blocked in Deliver() when Flush() is called
+			pSource->SetOutputWhenPaused(true);
+			REQUIRE(SUCCEEDED(Control->Pause()));
+			for (std::uint32_t i = 1; i <= 5; i++)
+				CHECK(Holder.Input(SourceVideoPID, i));
+			::Sleep(200);
+			CHECK(pSink->GetPacketCount() == 0);
+
+			std::thread FlushThread([pSource]() { pSource->Flush(); });
+			const DWORD Begin = ::GetTickCount();
+			FlushThread.join();
+			CHECK(::GetTickCount() - Begin < 2000);
+
+			// Packets queued before the flush are dropped; later ones are delivered
+			REQUIRE(SUCCEEDED(Control->Run()));
+			for (std::uint32_t i = 6; i <= 10; i++)
+				CHECK(Holder.Input(SourceVideoPID, i));
+			REQUIRE(pSink->WaitPackets(5));
+			::Sleep(50);
+			CHECK(pSink->GetSerials() == SerialRange(6, 10));
+		}
+
 		SECTION("Initial buffering holds delivery until the queue fills up") {
 			// キューは 0x1000 パケットなので 50% は 2048 パケット
 			REQUIRE(pSource->SetInitialPoolPercentage(50));
