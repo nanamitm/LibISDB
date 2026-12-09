@@ -884,7 +884,7 @@ uint16_t AnalyzerFilter::GetFirst1SegServiceID() const
 	}
 
 	if (MinPID == 0xFFFF_u16)
-		return PID_INVALID;
+		return SERVICE_ID_INVALID;
 
 	return m_ServiceList[MinIndex].ServiceID;
 }
@@ -2031,6 +2031,7 @@ void AnalyzerFilter::OnPMTSection(const PSITableBase *pTable, const PSISection *
 	Info.CaptionESList.clear();
 	Info.DataCarrouselESList.clear();
 	Info.OtherESList.clear();
+	Info.ECMList.clear();
 
 	for (int ESIndex = 0; ESIndex < pPMTTable->GetESCount(); ESIndex++) {
 		ESInfo ES;
